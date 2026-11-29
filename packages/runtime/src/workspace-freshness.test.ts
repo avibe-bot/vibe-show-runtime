@@ -167,6 +167,31 @@ it("does not scan dependencies, caches, generated output, or external directory 
   await writeFile(join(temp, "outside/hidden.js"), "ignored")
   await symlink(join(temp, "outside"), join(root, "alias"), process.platform === "win32" ? "junction" : "dir")
   expect([...(await workspaceSnapshot(root, join(root, "custom-cache"))).keys()].map((s) => basename(s))).toEqual(["alias"])
+  // An excludeDir that is an ancestor of (or equal to) the workspace root must not mask workspace files.
+  await writeFile(join(root, "visible.tsx"), "export default 1")
+  expect([...(await workspaceSnapshot(root, temp)).keys()].map((s) => basename(s)).sort()).toEqual(["alias", "ignored.js", "visible.tsx"])
+  expect([...(await workspaceSnapshot(root, root)).keys()].map((s) => basename(s)).sort()).toEqual(["alias", "ignored.js", "visible.tsx"])
+
+  const fake = createFakeVite()
+  const registry = createFakeWatchRegistry()
+  const visible = join(root, "visible.tsx")
+  fake.modules.set(visible.replaceAll("\\", "/"), new Set([{}]))
+  const changes: string[] = []
+  fake.watcher.on("change", (file: string) => changes.push(file))
+  const observer = observeWorkspace(root, "ancestor-exclude", fake.vite, await scanWorkspaceTree(root, temp), temp, {
+    watch: registry.watch,
+    recursiveWatch: true,
+    debounceMs: 10,
+    consumerFallbackMs: 50
+  })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+    await writeFile(visible, "export default 2")
+    registry.watchers[0]!.emitFsEvent("change", "visible.tsx")
+    await expect.poll(() => changes.includes(visible), { timeout: 1_000 }).toBe(true)
+  } finally {
+    observer.close()
+  }
 })
 
 type FakeWatcher = EventEmitter & FSWatcher & {

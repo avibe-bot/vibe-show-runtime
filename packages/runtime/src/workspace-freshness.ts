@@ -36,6 +36,11 @@ function isWithinDir(candidate: string, dir: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
+function isStrictlyWithinDir(candidate: string, dir: string): boolean {
+  const rel = relative(normalizeForCompare(dir), normalizeForCompare(candidate))
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
 function isExcludedNativeEvent(
   watchedDir: string,
   filename: string | Buffer | null | undefined,
@@ -59,7 +64,8 @@ function isExcludedNativeEvent(
 // part of the snapshot; authorized targets in the workspace are scanned once.
 export async function scanWorkspaceTree(workspace: string, excludeDir?: string): Promise<WorkspaceTree> {
   const root = await realpath(workspace)
-  const canonicalExclude = excludeDir ? await realpath(excludeDir).catch(() => resolve(excludeDir)) : undefined
+  const resolvedExclude = excludeDir ? await realpath(excludeDir).catch(() => resolve(excludeDir)) : undefined
+  const canonicalExclude = resolvedExclude && isStrictlyWithinDir(resolvedExclude, root) ? resolvedExclude : undefined
   const files: Snapshot = new Map()
   const dirs = new Set<string>()
   async function visit(dir: string) {
@@ -116,7 +122,8 @@ export function observeWorkspace(
   const scanTree = options.scan ?? scanWorkspaceTree
   const debounceMs = options.debounceMs ?? NATIVE_DEBOUNCE_MS
   const consumerFallbackMs = options.consumerFallbackMs ?? CONSUMER_FALLBACK_POLL_MS
-  const canonicalExclude = initial.excludeDir ?? (excludeDir ? resolve(excludeDir) : undefined)
+  const resolvedExclude = initial.excludeDir ?? (excludeDir ? resolve(excludeDir) : undefined)
+  const canonicalExclude = resolvedExclude && isStrictlyWithinDir(resolvedExclude, initial.root) ? resolvedExclude : undefined
 
   const watchedRoot = initial.root
   let previous = initial.files
