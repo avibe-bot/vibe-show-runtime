@@ -1,28 +1,83 @@
 import { randomUUID } from "node:crypto"
+import { watch as fsWatch, type FSWatcher, type WatchListener, type WatchOptionsWithStringEncoding } from "node:fs"
 import { lstat, readdir, realpath } from "node:fs/promises"
-import { join } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ViteDevServer } from "vite"
 
 export const workspaceRevisions = new WeakMap<ViteDevServer, string>()
-const POLL_MS = 1_000
+const CONSUMER_FALLBACK_POLL_MS = 1_000
+const NATIVE_DEBOUNCE_MS = 25
 const excluded = new Set(["node_modules", ".git", "dist", "build", ".vite-cache", ".show-vendor"])
 type FileStamp = { identity: string; mtime: bigint; link: boolean }
-type Snapshot = Map<string, FileStamp>
+export type Snapshot = Map<string, FileStamp>
+export type WorkspaceTree = { root: string; files: Snapshot; dirs: Set<string>; excludeDir?: string }
+
+export type NativeWatchFn = (
+  filename: string,
+  options: WatchOptionsWithStringEncoding,
+  listener: WatchListener<string>
+) => FSWatcher
+
+export type ObserveWorkspaceOptions = {
+  watch?: NativeWatchFn
+  recursiveWatch?: boolean
+  scan?: (workspace: string, excludeDir?: string) => Promise<WorkspaceTree>
+  debounceMs?: number
+  consumerFallbackMs?: number
+}
+
+function normalizeForCompare(path: string): string {
+  const normalized = resolve(path)
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized
+}
+
+function isWithinDir(candidate: string, dir: string): boolean {
+  const rel = relative(normalizeForCompare(dir), normalizeForCompare(candidate))
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+function isStrictlyWithinDir(candidate: string, dir: string): boolean {
+  const rel = relative(normalizeForCompare(dir), normalizeForCompare(candidate))
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+function isExcludedNativeEvent(
+  watchedDir: string,
+  filename: string | Buffer | null | undefined,
+  recursive: boolean,
+  canonicalExclude?: string
+): boolean {
+  const name = typeof filename === "string" ? filename : filename ? String(filename) : ""
+  if (!name) return false
+  if (recursive) {
+    const segments = name.split(/[\\/]+/).filter(Boolean)
+    if (segments.some((segment) => excluded.has(segment))) return true
+  } else if (excluded.has(name)) {
+    return true
+  }
+  if (canonicalExclude && isWithinDir(join(watchedDir, name), canonicalExclude)) return true
+  return false
+}
 
 // Metadata only. Follow the workspace root (it can itself be a symlink),
 // never directory entries that point elsewhere. A symlink's own identity is
 // part of the snapshot; authorized targets in the workspace are scanned once.
-export async function workspaceSnapshot(workspace: string, excludeDir?: string): Promise<Snapshot> {
+export async function scanWorkspaceTree(workspace: string, excludeDir?: string): Promise<WorkspaceTree> {
+  const root = await realpath(workspace)
+  const resolvedExclude = excludeDir ? await realpath(excludeDir).catch(() => resolve(excludeDir)) : undefined
+  const canonicalExclude = resolvedExclude && isStrictlyWithinDir(resolvedExclude, root) ? resolvedExclude : undefined
   const files: Snapshot = new Map()
+  const dirs = new Set<string>()
   async function visit(dir: string) {
     // Dirent is a hint from the parent listing. Recheck before and after the
     // listing so a replaced directory cannot admit its target's children.
     if (await realpath(dir) !== dir) return
     const entries = await readdir(dir, { withFileTypes: true })
     if (await realpath(dir) !== dir) return
+    dirs.add(dir)
     for (const entry of entries) {
       const file = join(dir, entry.name)
-      if (excluded.has(entry.name) || file === excludeDir) continue
+      if (excluded.has(entry.name) || (canonicalExclude && isWithinDir(file, canonicalExclude))) continue
       try {
         if (entry.isDirectory()) await visit(file)
         else {
@@ -35,28 +90,163 @@ export async function workspaceSnapshot(workspace: string, excludeDir?: string):
       }
     }
   }
-  await visit(await realpath(workspace))
-  return files
+  await visit(root)
+  return { root, files, dirs, excludeDir: canonicalExclude }
 }
 
-// The request preflight and the timer consume ONE ordered history. A request
-// arriving during a scan gets the following pass, never a sample started
-// before that request. Concurrent waiters for that following pass share it.
+export async function workspaceSnapshot(workspace: string, excludeDir?: string): Promise<Snapshot> {
+  return (await scanWorkspaceTree(workspace, excludeDir)).files
+}
+
+// Idle warmed sessions never poll on a timer: passive native fs.watch delivers
+// file notifications with zero periodic I/O, while request preflight check()
+// guarantees freshness for reopened pages and requests even if native events
+// are dropped. While at least one HMR WebSocket consumer is connected, a
+// consumer-gated fallback check preserves live updates on filesystems that drop
+// native events and stops immediately when the last consumer disconnects.
+//
+// The request preflight, native notifications, and consumer fallback share ONE
+// ordered history. A request arriving during a scan gets the following pass,
+// never a sample started before that request; concurrent waiters share it.
 export function observeWorkspace(
-  workspace: string, sessionId: string, vite: ViteDevServer, initial: Snapshot, excludeDir?: string
+  workspace: string,
+  sessionId: string,
+  vite: ViteDevServer,
+  initial: WorkspaceTree,
+  excludeDir?: string,
+  options: ObserveWorkspaceOptions = {}
 ) {
   workspaceRevisions.set(vite, randomUUID())
-  let previous = initial
+  const watchImpl: NativeWatchFn = options.watch ?? ((target, opts, listener) => fsWatch(target, opts, listener))
+  const recursiveWatch = options.recursiveWatch ?? (process.platform === "darwin" || process.platform === "win32")
+  const scanTree = options.scan ?? scanWorkspaceTree
+  const debounceMs = options.debounceMs ?? NATIVE_DEBOUNCE_MS
+  const consumerFallbackMs = options.consumerFallbackMs ?? CONSUMER_FALLBACK_POLL_MS
+  const resolvedExclude = initial.excludeDir ?? (excludeDir ? resolve(excludeDir) : undefined)
+  const canonicalExclude = resolvedExclude && isStrictlyWithinDir(resolvedExclude, initial.root) ? resolvedExclude : undefined
+
+  const watchedRoot = initial.root
+  let previous = initial.files
   let requiresWarm = false
   let closed = false
   let running: Promise<void> | undefined
   let queued: Promise<void> | undefined
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+  const nativeWatchers = new Map<string, FSWatcher>()
+  let nativeDegraded = false
+  let degradedReason: string | undefined
+  let degradedLogged = false
+
+  function hasLiveConsumers(): boolean {
+    return (vite.ws?.clients?.size ?? 0) > 0
+  }
+
+  function clearDebounceTimer() {
+    if (!debounceTimer) return
+    clearTimeout(debounceTimer)
+    debounceTimer = undefined
+  }
+
+  function clearFallbackTimer() {
+    if (!fallbackTimer) return
+    clearTimeout(fallbackTimer)
+    fallbackTimer = undefined
+  }
+
+  function closeNativeWatchers() {
+    for (const watcher of nativeWatchers.values()) {
+      try { watcher.close() } catch {}
+    }
+    nativeWatchers.clear()
+  }
+
+  function releaseWatchersAndTimers() {
+    clearDebounceTimer()
+    clearFallbackTimer()
+    closeNativeWatchers()
+  }
+
+  function markDegraded(error: unknown, logRuntimeError: boolean) {
+    nativeDegraded = true
+    const message = error instanceof Error ? error.message : String(error)
+    degradedReason ??= message
+    if (logRuntimeError && !degradedLogged) {
+      degradedLogged = true
+      console.error(JSON.stringify({
+        level: "warn",
+        source: "show-runtime",
+        event: "workspace-watch-degraded",
+        sessionId,
+        message
+      }))
+    }
+  }
+
+  function scheduleNativeScan() {
+    if (closed || requiresWarm) return
+    clearDebounceTimer()
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined
+      runBackgroundCheck("native")
+    }, debounceMs)
+    debounceTimer.unref?.()
+  }
+
+  function scheduleFallbackPoll() {
+    if (closed || requiresWarm || fallbackTimer || !hasLiveConsumers() || consumerFallbackMs <= 0) return
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = undefined
+      if (closed || requiresWarm || !hasLiveConsumers()) return
+      runBackgroundCheck("fallback")
+    }, consumerFallbackMs)
+    fallbackTimer.unref?.()
+  }
+
+  function attachWatcher(dir: string, recursive: boolean, logRuntimeError: boolean) {
+    if (closed || requiresWarm || nativeWatchers.has(dir)) return
+    try {
+      const watcher = watchImpl(dir, { recursive, persistent: false }, (_eventType, filename) => {
+        if (closed || requiresWarm) return
+        if (isExcludedNativeEvent(dir, filename, recursive, canonicalExclude)) return
+        scheduleNativeScan()
+      })
+      watcher.on("error", (error) => {
+        if (nativeWatchers.get(dir) === watcher) nativeWatchers.delete(dir)
+        try { watcher.close() } catch {}
+        if (closed || requiresWarm) return
+        if (recursive) markDegraded(error, true)
+        scheduleNativeScan()
+      })
+      nativeWatchers.set(dir, watcher)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (!recursive && (code === "ENOENT" || code === "ENOTDIR")) {
+        scheduleNativeScan()
+        return
+      }
+      markDegraded(error, logRuntimeError)
+    }
+  }
+
+  function syncDirectoryWatchers(dirs: Set<string>, logRuntimeError: boolean) {
+    if (closed || requiresWarm) return
+    for (const [dir, watcher] of nativeWatchers) {
+      if (dirs.has(dir)) continue
+      nativeWatchers.delete(dir)
+      try { watcher.close() } catch {}
+    }
+    for (const dir of dirs) {
+      if (!nativeWatchers.has(dir)) attachWatcher(dir, false, logRuntimeError)
+    }
+  }
+
   async function scan() {
     if (closed || requiresWarm) return
-    const current = await workspaceSnapshot(workspace, excludeDir)
+    const current = await scanTree(workspace, excludeDir)
     if (closed) return
     const changed: string[] = []
-    for (const [file, signature] of current) {
+    for (const [file, signature] of current.files) {
       const old = previous.get(file)
       if (old?.identity === signature.identity) continue
       // Fast path only for ordinary source edits with the runtime-owned plugin
@@ -66,31 +256,43 @@ export function observeWorkspace(
           !/\.[cm]?[jt]sx?$/i.test(file) || /(?:^|[\\/])[^\\/]*config\.[^\\/]+$/i.test(file)) requiresWarm = true
       changed.push(file)
     }
-    if (previous.size !== current.size) requiresWarm = true
-    previous = current
+    if (previous.size !== current.files.size || current.root !== watchedRoot) requiresWarm = true
+    previous = current.files
     if (requiresWarm) {
+      releaseWatchersAndTimers()
       // Module resolution (not just transforms) and public-file/glob indexes
       // depend on tree membership. Reuse the runtime's normal warm path on the
       // next request, including the reload requested by an already-open page.
       vite.ws.send({ type: "full-reload" })
-    } else if (changed.length) {
-      // A cached module may inline other inputs (e.g. CSS @import), or have
-      // multiple URL/query variants. Invalidate before ANY conditional GET;
-      // then let Vite deliver its normal plugin hooks and React HMR messages.
-      workspaceRevisions.set(vite, randomUUID())
-      for (const env of Object.values(vite.environments)) env.moduleGraph.invalidateAll()
-      const graph = vite.environments.client.moduleGraph
-      const needsReload = changed.some((file) => !graph.getModulesByFile(file.replaceAll("\\", "/"))?.size)
-      for (const file of changed) vite.watcher.emit("change", file)
-      // A plain <script src> served by public middleware never entered the HMR graph.
-      if (needsReload) vite.ws.send({ type: "full-reload" })
+    } else {
+      if (!recursiveWatch) syncDirectoryWatchers(current.dirs, true)
+      if (changed.length) {
+        // A cached module may inline other inputs (e.g. CSS @import), or have
+        // multiple URL/query variants. Invalidate before ANY conditional GET;
+        // then let Vite deliver its normal plugin hooks and React HMR messages.
+        workspaceRevisions.set(vite, randomUUID())
+        for (const env of Object.values(vite.environments)) env.moduleGraph.invalidateAll()
+        const graph = vite.environments.client.moduleGraph
+        const needsReload = changed.some((file) => !graph.getModulesByFile(file.replaceAll("\\", "/"))?.size)
+        for (const file of changed) vite.watcher.emit("change", file)
+        // A plain <script src> served by public middleware never entered the HMR graph.
+        if (needsReload) vite.ws.send({ type: "full-reload" })
+      }
     }
   }
+
   function startScan() {
-    running = scan().finally(() => { running = undefined })
+    clearDebounceTimer()
+    clearFallbackTimer()
+    running = scan().finally(() => {
+      running = undefined
+      if (!closed && !requiresWarm && hasLiveConsumers()) scheduleFallbackPoll()
+    })
     return running
   }
+
   async function check() {
+    if (closed || requiresWarm) return false
     if (!running) await startScan()
     else {
       queued ??= running.catch(() => {}).then(() => { queued = undefined; return startScan() })
@@ -98,12 +300,80 @@ export function observeWorkspace(
     }
     return !requiresWarm
   }
-  const timer = setInterval(() => {
-    if (!running && !closed && !requiresWarm) void check().catch((error) => {
-      console.error(JSON.stringify({ level: "warn", source: "show-runtime", event: "workspace-poll-error", sessionId, message: String(error) }))
+
+  function runBackgroundCheck(trigger: "native" | "fallback" | "connect") {
+    if (closed || requiresWarm) return
+    if (trigger === "fallback" && running) return
+    if (trigger !== "fallback" && running && queued) return
+    void check().catch((error) => {
+      console.error(JSON.stringify({ level: "warn", source: "show-runtime", event: "workspace-poll-error", sessionId, trigger, message: String(error) }))
     })
-  }, POLL_MS)
-  timer.unref()
-  console.error(JSON.stringify({ level: "info", source: "show-runtime", event: "workspace-watch", sessionId, mode: "polling", intervalMs: POLL_MS }))
-  return { check, close() { closed = true; clearInterval(timer) } }
+  }
+
+  const onClientConnect = (_data: unknown, client?: { send?: (payload: { type: "full-reload" }) => void; socket?: { readyState?: number } }) => {
+    if (closed) return
+    if (requiresWarm) {
+      queueMicrotask(() => {
+        if (!closed && requiresWarm && (client?.socket?.readyState === undefined || client.socket.readyState === 1)) {
+          client?.send?.({ type: "full-reload" })
+        }
+      })
+      return
+    }
+    scheduleFallbackPoll()
+    runBackgroundCheck("connect")
+  }
+
+  const onClientDisconnect = () => {
+    if (!hasLiveConsumers()) clearFallbackTimer()
+  }
+
+  if (recursiveWatch) attachWatcher(watchedRoot, true, false)
+  else syncDirectoryWatchers(initial.dirs, false)
+
+  if (typeof vite.ws?.on === "function") {
+    vite.ws.on("vite:client:connect", onClientConnect)
+    vite.ws.on("vite:client:disconnect", onClientDisconnect)
+  }
+
+  if (hasLiveConsumers()) scheduleFallbackPoll()
+
+  if (!nativeDegraded && nativeWatchers.size > 0) {
+    console.error(JSON.stringify({
+      level: "info",
+      source: "show-runtime",
+      event: "workspace-watch",
+      sessionId,
+      mode: "native",
+      recursive: recursiveWatch,
+      watchedDirs: nativeWatchers.size,
+      idlePolling: false,
+      consumerFallbackIntervalMs: consumerFallbackMs
+    }))
+  } else {
+    degradedLogged = true
+    console.error(JSON.stringify({
+      level: "warn",
+      source: "show-runtime",
+      event: "workspace-watch",
+      sessionId,
+      mode: "request-and-consumer",
+      idlePolling: false,
+      consumerFallbackIntervalMs: consumerFallbackMs,
+      reason: degradedReason ?? "native-watch-unavailable"
+    }))
+  }
+
+  return {
+    check,
+    close() {
+      if (closed) return
+      closed = true
+      releaseWatchersAndTimers()
+      if (typeof vite.ws?.off === "function") {
+        vite.ws.off("vite:client:connect", onClientConnect)
+        vite.ws.off("vite:client:disconnect", onClientDisconnect)
+      }
+    }
+  }
 }
