@@ -31,7 +31,7 @@ import {
   ssrMarkdownEntryPlugin
 } from "./ssr-markdown-entry-plugin.js"
 import { registerSsrModuleValidationInvalidator } from "./ssr-module-validation-cache.js"
-import { observeWorkspace, workspaceSnapshot } from "./workspace-freshness.js"
+import { observeWorkspace, scanWorkspaceTree } from "./workspace-freshness.js"
 import { ensureSessionTemplate } from "./templates.js"
 import { createVendorExternalizePlugins, isProvidedVendorSpecifier } from "./vendor-externalize-plugin.js"
 import {
@@ -848,7 +848,7 @@ export function createShowRuntime(
     await withViteCacheWarmLock(cacheDir, async () => {
       const viteStarted = performance.now()
       const excludedCache = await realpath(dirname(cacheDir))
-      const baseline = await workspaceSnapshot(session.workspace, excludedCache)
+      const baseline = await scanWorkspaceTree(session.workspace, excludedCache)
       session.vite = await createViteServer(viteConfig)
       observers.set(session.vite, observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache))
       registerSsrModuleValidationInvalidator(
@@ -894,6 +894,7 @@ export function createShowRuntime(
       return
     }
     observers.get(vite)?.close()
+    observers.delete(vite)
     session.state = "closing"
     session.updatedAt = new Date()
     session.closing = (async () => {

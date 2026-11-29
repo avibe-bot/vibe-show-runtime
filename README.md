@@ -243,26 +243,38 @@ export function GET(_request: Request, context: VibeContext) {
 
 ### Workspace updates
 
-Each warm session polls its own workspace once a second, so an open Show Page receives
-Vite updates even on filesystems that drop native events. It does
-not poll the shared install, symlink targets outside the workspace, `node_modules`, `.git`,
-`dist`, or `build`. Suspending or pruning the session closes its watcher. Look in the Show
-Runtime log for this line (substitute the session ID):
+Each warm session observes its workspace without idle polling:
+
+- **When idle (no open HMR consumers):** passive native `fs.watch` (recursive on macOS/Windows,
+  non-recursive per non-excluded directory on Linux) delivers file notifications with zero
+  periodic scans. It does not watch or scan the shared install, symlink targets outside the
+  workspace, `node_modules`, `.git`, `dist`, `build`, `.vite-cache`, or `.show-vendor`.
+- **When a Show Page is open (connected HMR WebSocket client):** native notifications trigger
+  debounced updates, and a consumer-gated 1-second fallback scan keeps open pages fresh even on
+  filesystems that silently drop native events. Disconnecting the last HMR client stops the
+  fallback timer immediately.
+- **On every request or reopen:** request preflight reconciles the workspace snapshot before
+  reusing an active Vite session, so reopened pages and API/Markdown requests always reflect
+  edits, adds, deletes, and renames even if native events were unavailable while idle.
+- **Resource release:** structural rebuilds (`requiresWarm`), session suspension, idle pruning,
+  and server shutdown close all native watchers, timers, and WebSocket listeners.
+
+Look in the Show Runtime log for this line (substitute the session ID):
 
 ```json
-{"level":"info","source":"show-runtime","event":"workspace-watch","sessionId":"<id>","mode":"polling","intervalMs":1000}
+{"level":"info","source":"show-runtime","event":"workspace-watch","sessionId":"<id>","mode":"native","recursive":true,"watchedDirs":1,"idlePolling":false,"consumerFallbackIntervalMs":1000}
 ```
 
-Cost is one metadata check per file plus one directory listing per directory per pass.
-In a local arm64 Mac test with 50 source files and three directories, a warmed idle Vite
-process used about 0.23% of one CPU core over ten seconds; a request-triggered scan took
-about 1.1 ms. These are examples, not bounds for large workspaces or network mounts.
-The same check runs before a request reuses a session. Ordinary JS/TS edits invalidate
-transforms before Vite handles conditional GETs. Changes to tree membership, symlinks,
-package metadata, stylesheets, or other compiler/configuration inputs reload the page and
-rebuild Vite on the next request. The same fallback covers preserved timestamps and custom
-Vite configs. Concurrent requests share one rebuild; a live refresh does not recreate
-deliberately deleted scaffold files.
+If native watching cannot attach (for example, OS watch-limit exhaustion), the runtime logs
+`"mode":"request-and-consumer"` with `"idlePolling":false`: idle sessions still do not poll,
+request preflight preserves freshness on reopen/requests, and open HMR clients use the
+consumer-gated fallback.
+
+Ordinary JS/TS edits invalidate transforms before Vite handles conditional GETs. Changes to tree
+membership, symlinks, package metadata, stylesheets, or other compiler/configuration inputs
+reload open pages and rebuild Vite on the next request. The same fallback covers preserved
+timestamps and custom Vite configs. Concurrent requests share one rebuild; a live refresh does
+not recreate deliberately deleted scaffold files.
 
 This guarantee covers page source, routes and assets, not changes to custom build tools.
 For example, Node can cache a helper imported by `postcss.config.mjs` beyond the lifetime
