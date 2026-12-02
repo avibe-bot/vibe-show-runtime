@@ -716,6 +716,56 @@ export function withParenthetical(base: string, clause: string | undefined): str
   return clause ? `${base}（${clause}）` : base
 }
 
+/** Structural shape of a React synthetic or native DOM keyboard event for IME composition checks. */
+export type ComposingKeyEvent = {
+  key?: string
+  isComposing?: boolean
+  keyCode?: number
+  nativeEvent?: { isComposing?: boolean; keyCode?: number }
+}
+
+const LEGACY_COMPOSING_KEY_CODE = 229
+
+/**
+ * Whether a keyboard event belongs to an active IME composition rather than the user's final keystroke.
+ *
+ * Checks both `isComposing` (React synthetic `nativeEvent.isComposing` and native `isComposing`) and the
+ * legacy `keyCode === 229` / `key === "Process"` signals: WebKit/Safari fires `compositionend` before the
+ * confirming Enter `keydown`, leaving `isComposing === false` while still marking `keyCode === 229`.
+ */
+export function isComposingKey(event: ComposingKeyEvent): boolean {
+  return (
+    event.nativeEvent?.isComposing === true
+    || event.isComposing === true
+    || event.keyCode === LEGACY_COMPOSING_KEY_CODE
+    || event.nativeEvent?.keyCode === LEGACY_COMPOSING_KEY_CODE
+    || event.key === "Process"
+  )
+}
+
+export type AnnotationSubmitKeyEvent = ComposingKeyEvent & {
+  key: string
+  shiftKey?: boolean
+  defaultPrevented?: boolean
+}
+
+/**
+ * Whether a keydown in the smart annotation textarea should submit the annotation: plain Enter (no Shift)
+ * on a hardware-keyboard device, outside an IME composition, and not already consumed.
+ */
+export function shouldSubmitAnnotationOnKeyDown(
+  event: AnnotationSubmitKeyEvent,
+  touchInput: boolean
+): boolean {
+  return (
+    !touchInput
+    && !event.defaultPrevented
+    && event.key === "Enter"
+    && !event.shiftKey
+    && !isComposingKey(event)
+  )
+}
+
 /** Whether an event target is a text-editable element (typing there must not trigger the shortcut). */
 export function isEditableTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") return false
@@ -727,13 +777,15 @@ export function isEditableTarget(target: unknown): boolean {
 
 /**
  * Whether a keydown should toggle FAB visibility: Alt+M (macOS ⌥M) with Alt as the ONLY modifier, matched
- * by character OR physical `code` (macOS ⌥M yields "µ"), not an auto-repeat, and focus not in an editable
- * element. Pure, so the modifier-exclusivity + editable-focus guard is unit-tested without a DOM.
+ * by character OR physical `code` (macOS ⌥M yields "µ"), not an auto-repeat, not mid-IME composition, and
+ * focus not in an editable element. Pure, so the modifier-exclusivity + editable-focus guard is unit-tested
+ * without a DOM.
  */
 export function shouldToggleFabShortcut(
-  event: { key: string; code?: string; altKey: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; repeat?: boolean },
+  event: ComposingKeyEvent & { key: string; code?: string; altKey: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; repeat?: boolean },
   target: unknown
 ): boolean {
+  if (isComposingKey(event)) return false
   if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false // Alt is the ONLY modifier
   if (event.repeat) return false // holding the combo must not flip-flop visibility
   const matchesKey = (event.key ?? "").toLowerCase() === ANNOTATION_FAB_SHORTCUT_KEY || event.code === "KeyM"

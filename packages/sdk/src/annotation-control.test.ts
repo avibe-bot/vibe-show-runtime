@@ -54,6 +54,8 @@ import {
   deadlineRetiresToast,
   fabToastDurationMs,
   stripFabParamsFromUrl,
+  isComposingKey,
+  shouldSubmitAnnotationOnKeyDown,
   isEditableTarget,
   shouldToggleFabShortcut,
   snapToNearestEdge,
@@ -845,6 +847,35 @@ describe("Alt+M FAB toggle shortcut guard (Lane R12)", () => {
     expect(shouldToggleFabShortcut({ key: "m", code: "KeyM", altKey: false }, null)).toBe(false) // no Alt
     expect(shouldToggleFabShortcut({ key: "k", code: "KeyK", altKey: true }, null)).toBe(false) // wrong key
     expect(shouldToggleFabShortcut(alt({ repeat: true }), null)).toBe(false) // auto-repeat while held
+    expect(shouldToggleFabShortcut(alt({ isComposing: true }), null)).toBe(false) // active IME composition
+    expect(shouldToggleFabShortcut(alt({ keyCode: 229 }), null)).toBe(false) // legacy/WebKit IME signal
+  })
+})
+
+describe("IME composition keyboard guards", () => {
+  it("recognizes composition across standard, React synthetic, legacy keyCode 229, and Process key signals", () => {
+    expect(isComposingKey({ isComposing: true })).toBe(true)
+    expect(isComposingKey({ nativeEvent: { isComposing: true } })).toBe(true)
+    expect(isComposingKey({ keyCode: 229, isComposing: false })).toBe(true)
+    expect(isComposingKey({ nativeEvent: { keyCode: 229, isComposing: false } })).toBe(true)
+    expect(isComposingKey({ key: "Process", isComposing: false })).toBe(true)
+
+    expect(isComposingKey({ key: "Enter", keyCode: 13, isComposing: false, nativeEvent: { isComposing: false, keyCode: 13 } })).toBe(false)
+    expect(isComposingKey({})).toBe(false)
+  })
+
+  it("submits smart annotations only on a plain non-composing hardware-keyboard Enter", () => {
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, keyCode: 13, isComposing: false }, false)).toBe(true)
+
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, isComposing: true }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, nativeEvent: { isComposing: true } }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, keyCode: 229, isComposing: false }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, nativeEvent: { keyCode: 229, isComposing: false } }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Process", shiftKey: false, keyCode: 229 }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: true, keyCode: 13, isComposing: false }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, keyCode: 13, isComposing: false }, true)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "Enter", shiftKey: false, keyCode: 13, isComposing: false, defaultPrevented: true }, false)).toBe(false)
+    expect(shouldSubmitAnnotationOnKeyDown({ key: "a", shiftKey: false, keyCode: 65, isComposing: false }, false)).toBe(false)
   })
 })
 
