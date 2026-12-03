@@ -97,6 +97,8 @@ import {
   settledCopyState,
   mergeCopyState,
   deadlineRetiresToast,
+  isComposingKey,
+  shouldSubmitAnnotationOnKeyDown,
   shouldToggleFabShortcut,
   readStoredFloatPlacement,
   writeStoredFloatPlacement,
@@ -1577,7 +1579,7 @@ export function AnnotationOverlay({
 
   React.useEffect(() => {
     function escape(event: KeyboardEvent) {
-      if (event.key !== "Escape" || !active) return
+      if (event.key !== "Escape" || !active || isComposingKey(event)) return
       // Esc cancels an open draft first; a second Esc (nothing open) exits annotation mode (§6).
       if (draft || screenshotDraft) {
         setDraft(null)
@@ -1872,9 +1874,11 @@ export function AnnotationOverlay({
                 onVoiceBusyChange={setSmartVoiceBusy}
                 onKeyDown={(event) => {
                   // Enter sends when a hardware keyboard is present (Shift+Enter for a newline); a
-                  // touch device keeps Enter as a newline. Keyed on input capability, not layout, so a
-                  // narrow desktop window in the sheet layout still submits on Enter.
-                  if (event.key === "Enter" && !event.shiftKey && !touchInput) {
+                  // touch device keeps Enter as a newline, and IME composition Enters (including
+                  // WebKit's post-compositionend keyCode 229) stay with the input method. Keyed on
+                  // input capability, not layout, so a narrow desktop window in the sheet layout
+                  // still submits on Enter.
+                  if (shouldSubmitAnnotationOnKeyDown(event, touchInput)) {
                     event.preventDefault()
                     void submit()
                   }
@@ -2872,7 +2876,7 @@ function ToolbarHelp({ tip, hideOptions, triggerLabel, onHide }: { tip: string; 
   React.useEffect(() => {
     if (!open || typeof document === "undefined") return
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key !== "Escape") return
+      if (event.key !== "Escape" || isComposingKey(event)) return
       event.stopPropagation()
       event.preventDefault()
       closeTip()
@@ -2985,7 +2989,7 @@ function CommentSurface({ anchorRect, cramped, onClose, footer, children, width 
   const keyGuard = {
     onKeyDown: (event: React.KeyboardEvent) => {
       event.stopPropagation()
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isComposingKey(event)) {
         event.preventDefault()
         onClose()
       }
