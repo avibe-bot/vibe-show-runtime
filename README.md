@@ -190,11 +190,12 @@ for the dependency-update workflow and extracted-archive smoke checks.
 
 ## Runtime Server
 
-The first runtime server is available through `@avibe/show-runtime`:
-
-```bash
-npx avibe-show-runtime --workspace-root .show --port 4177
-```
+Avibe starts the matching runtime on IPv4 loopback. The CLI takes
+`--port auto-v1` and reads 64 lowercase hexadecimal characters from stdin
+(no newline, then EOF), generated afresh by the parent. The parent sets
+`X-Avibe-Show-Transport` on each HTTP request and WebSocket upgrade.
+In-process callers of `startShowRuntimeServer` use `server.transportHeaders()`
+only on requests to `server.url`. Keep these headers out of logs and clients.
 
 Local API:
 
