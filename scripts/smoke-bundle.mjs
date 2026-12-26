@@ -61,7 +61,7 @@ export default function App() {
 `)
   const runtime = await startShowRuntimeServer({ workspaceRoot, cacheRoot: join(root, "cache") })
   try {
-    const get = (path, init) => fetch(`${runtime.url}${path}`, { ...init, signal: AbortSignal.timeout(30000) })
+    const get = (path, init) => fetch(`${runtime.url}${path}`, { ...init, headers: { ...init?.headers, ...runtime.transportHeaders() }, signal: AbortSignal.timeout(30000) })
     assert.equal((await get("/health")).status, 200)
     const ensured = await (await get("/sessions/smoke/ensure", { method: "POST" })).json()
     assert.equal(ensured.state, "active", JSON.stringify(ensured))

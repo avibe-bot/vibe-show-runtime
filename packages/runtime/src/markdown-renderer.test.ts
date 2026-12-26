@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import { fork, spawn, type ChildProcess, type ForkOptions } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { get as httpGet } from "node:http"
 import { tmpdir } from "node:os"
@@ -39,6 +39,14 @@ import { SsrSandboxEvaluator } from "./ssr-markdown-sandbox.js"
 import type { ShowRuntimeOptions } from "./types.js"
 import type { WorkspaceFingerprinter } from "./workspace-fingerprint.js"
 
+const transportKey = randomBytes(32).toString("hex")
+const transport = { "x-avibe-show-transport": transportKey }
+function fetch(url: string, options?: RequestInit) {
+  const headers = new Headers(options?.headers)
+  headers.set("x-avibe-show-transport", transportKey)
+  return globalThis.fetch(url, { ...options, headers, redirect: "manual" })
+}
+
 const sourceDirectory = dirname(fileURLToPath(import.meta.url))
 const fixtureRoot = join(sourceDirectory, "__fixtures__", "ssr-markdown")
 const dependencyRoot = resolve(sourceDirectory, "../../..")
@@ -75,7 +83,7 @@ async function startFixtureServer(
     cacheRoot: join(workspaceRoot, ".vite-cache"),
     idlePruneIntervalMs: 0,
     ...options
-  }, { ...dependencies, markdownWorker })
+  }, { ...dependencies, markdownWorker, transportKey })
   cleanups.push(async () => {
     await server.close()
     await rm(workspaceRoot, {
@@ -1623,7 +1631,7 @@ describe("SSR Markdown endpoint", () => {
       dependencyRoot,
       cacheRoot: join(workspaceRoot, ".vite-cache"),
       idlePruneIntervalMs: 0
-    })
+    }, { transportKey })
     cleanups.push(async () => {
       await runtime.close()
       await rm(workspaceRoot, {
@@ -1951,7 +1959,7 @@ describe("SSR Markdown endpoint", () => {
     await runtime.runtime.ensureSession("semantic", "/show/semantic/")
 
     await new Promise<void>((resolveDisconnect) => {
-      const request = httpGet(markdownUrl(runtime.url, "hung-load"))
+      const request = httpGet(markdownUrl(runtime.url, "hung-load"), { headers: transport })
       request.on("error", () => undefined)
       request.once("close", resolveDisconnect)
       setTimeout(() => request.destroy(), 200).unref?.()

@@ -8,7 +8,8 @@ import { readFileSync } from "node:fs"
 import { request as httpRequest } from "node:http"
 import { isFileLoadingAllowed } from "vite"
 import { showHmrTransitionPlugin } from "../packages/runtime/dist/hmr-transition-plugin.js"
-import { startShowRuntimeServer } from "../packages/runtime/dist/server.js"
+import { randomBytes } from "node:crypto"
+import { startShowRuntimeServer as startRuntime } from "../packages/runtime/dist/server.js"
 import { cn } from "../packages/ui/dist/utils.js"
 import { dependencyFingerprint, pruneSupersededCacheDirs } from "../packages/runtime/dist/vendor.js"
 import {
@@ -197,6 +198,12 @@ export default function App() {
 `
 await writeFile(join(root, "legacy", "src", "App.tsx"), legacyApp)
 await symlink(join(staleDependencyRoot, "node_modules"), join(root, "smoke", "node_modules"), "junction")
+const transportKey = randomBytes(32).toString("hex")
+const transport = { "x-avibe-show-transport": transportKey }
+const startShowRuntimeServer = (options) => startRuntime(options, { transportKey })
+const fetch = (url, init) => globalThis.fetch(url, {
+  ...init, headers: { ...init?.headers, ...transport }, redirect: "manual"
+})
 const runtime = await startShowRuntimeServer({ workspaceRoot: root, cacheRoot, fallbackDelaySeconds: 30 })
 
 try {
@@ -1258,6 +1265,7 @@ function rawHttpGet(origin, path) {
   return new Promise((resolve, reject) => {
     const request = httpRequest({
       hostname: url.hostname,
+      headers: transport,
       port: url.port,
       method: "GET",
       path
@@ -1387,7 +1395,7 @@ try {
     workspaceRoot: archiveWorkspaceRoot,
     cacheRoot: archiveCacheRoot,
     fallbackDelaySeconds: 30
-  })
+  }, { transportKey })
   try {
     const html = await loadAppEntry(archiveLikeRuntime.url, "archive-like")
     if (!html.includes("/_show-runtime/vendor/")) {
@@ -1516,8 +1524,9 @@ if (process.platform !== "win32") {
   const parentDeathRoot = await mkdtemp(join(tmpdir(), "avibe-show-parent-death-"))
   const wrapperSource = [
     `import { spawn } from "node:child_process"`,
-    `const child = spawn(process.execPath, [process.argv[1], "--workspace-root", process.argv[2], "--port", "0"], {`,
-    `  env: { ...process.env, VIBE_SHOW_RUNTIME_PARENT_DEATH_POLL_MS: "150" }, stdio: ["ignore", "pipe", "ignore"] })`,
+    `const child = spawn(process.execPath, [process.argv[1], "--workspace-root", process.argv[2], "--port", "auto-v1"], {`,
+    `  env: { ...process.env, VIBE_SHOW_RUNTIME_PARENT_DEATH_POLL_MS: "150" }, stdio: ["pipe", "pipe", "ignore"] })`,
+    `process.stdin.pipe(child.stdin)`,
     `let childStdout = ""`,
     `let reported = false`,
     `child.stdout.on("data", (data) => {`,
@@ -1531,8 +1540,9 @@ if (process.platform !== "win32") {
     `setInterval(() => {}, 1000)`
   ].join("\n")
   const wrapper = spawn(process.execPath, ["--input-type=module", "-e", wrapperSource, cliPath, parentDeathRoot], {
-    stdio: ["ignore", "pipe", "ignore"]
+    stdio: ["pipe", "pipe", "ignore"]
   })
+  wrapper.stdin.end(transportKey)
   const isAlive = (pid) => {
     try {
       process.kill(pid, 0)

@@ -4,6 +4,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink,
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import WebSocket from "ws"
 import type { ViteDevServer } from "vite"
 import { afterEach, expect, it } from "vitest"
 import { startShowRuntimeServer } from "./server.js"
@@ -43,7 +44,7 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   await symlink(join(temp, "workspaces"), workspaceRoot, process.platform === "win32" ? "junction" : "dir")
   server = await startShowRuntimeServer({ workspaceRoot, dependencyRoot, cacheRoot: join(temp, "cache") })
   const base = `${server.url}/sessions/test/app/`
-  const get = (path: string, headers?: Record<string, string>) => fetch(base + path, { headers })
+  const get = (path: string, headers?: Record<string, string>) => fetch(base + path, { headers: { ...headers, ...server!.transportHeaders() } })
   const page = "src/pages/first.tsx"
   const original = await get(page)
   const etag = original.headers.get("etag")!
@@ -71,7 +72,7 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
     const token = client.match(/const wsToken = "([^"]+)"/)?.[1]
     expect(token).toBeTruthy()
     const vite = server!.runtime.getSession("test")!.vite!
-    ws = new WebSocket(`${server!.url.replace("http:", "ws:")}${vite.config.base}__vite_hmr?token=${token}`, "vite-hmr")
+    ws = new WebSocket(`${server!.url.replace("http:", "ws:")}${vite.config.base}__vite_hmr?token=${token}`, "vite-hmr", { headers: server!.transportHeaders() })
     messages.length = 0
     ws.addEventListener("message", (e) => messages.push(JSON.parse(String(e.data))))
     await expect.poll(() => messages.some((m) => m.type === "connected")).toBe(true)
@@ -457,7 +458,7 @@ it("reflects edits, adds, renames, and deletes made while consumers are closed a
     idlePruneIntervalMs: 0
   })
   const base = `${server.url}/sessions/reopen/app/`
-  const get = (path: string, headers?: Record<string, string>) => fetch(base + path, { headers })
+  const get = (path: string, headers?: Record<string, string>) => fetch(base + path, { headers: { ...headers, ...server!.transportHeaders() } })
 
   // Warm page and open then close an HMR consumer.
   const firstResponse = await get("src/pages/first.tsx")
@@ -468,7 +469,7 @@ it("reflects edits, adds, renames, and deletes made while consumers are closed a
     const token = client.match(/const wsToken = "([^"]+)"/)?.[1]
     const vite = server.runtime.getSession("reopen")!.vite!
     const messages: Array<{ type: string }> = []
-    ws = new WebSocket(`${server.url.replace("http:", "ws:")}${vite.config.base}__vite_hmr?token=${token}`, "vite-hmr")
+    ws = new WebSocket(`${server.url.replace("http:", "ws:")}${vite.config.base}__vite_hmr?token=${token}`, "vite-hmr", { headers: server!.transportHeaders() })
     ws.addEventListener("message", (e) => messages.push(JSON.parse(String(e.data))))
     await expect.poll(() => messages.some((m) => m.type === "connected")).toBe(true)
     ws.close()

@@ -36,7 +36,20 @@ async function runBuildVendor() {
 async function runServer() {
   const workspaceRoot = resolve(getArg("--workspace-root") ?? ".show")
   const cacheRoot = getArg("--cache-root")
-  const port = Number(getArg("--port") ?? "0")
+  // A numeric port is not a launch contract for this server. Older CLIs also
+  // fail before binding when given this nonnumeric port selector.
+  let transportKey = ""
+  if (getArg("--port") === "auto-v1" && !process.stdin.isTTY) {
+    for await (const chunk of process.stdin) {
+      transportKey += chunk.toString("utf8")
+      if (transportKey.length > 64) break
+    }
+  }
+  if (!/^[a-f0-9]{64}$/.test(transportKey)) {
+    console.error("Start Show Runtime through Avibe with a matching runtime version.")
+    process.exit(1)
+  }
+  const port = 0
   const host = getArg("--host") ?? "127.0.0.1"
   const fallbackDelaySeconds = numberArg("--fallback-delay-seconds")
   const renderLoadTimeoutMs = positiveNumberArg("--render-load-timeout-ms")
@@ -56,7 +69,7 @@ async function runServer() {
     renderConversionTimeoutMs,
     renderCacheTtlMs,
     renderMaxOutputBytes
-  })
+  }, { transportKey })
 
   console.log(`Vibe Show Runtime listening at ${runtime.url}`)
   console.log(`Workspace root: ${workspaceRoot}`)

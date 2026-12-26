@@ -1,5 +1,6 @@
 import { scopeStaticValidators } from "./static-validators.js"
 import { workspaceRevisions } from "./workspace-freshness.js"
+import { randomBytes, timingSafeEqual } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { readFile, stat } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve } from "node:path"
@@ -31,6 +32,7 @@ const SLOW_TIMING_MS = Number(process.env.VIBE_SHOW_RUNTIME_SLOW_TIMING_MS ?? "1
 const SHOW_RUNTIME_PROTOCOL_VERSION = 1
 
 export type ShowRuntimeServerDependencies = {
+  transportKey?: string
   workspaceFingerprinter?: WorkspaceFingerprinter
   markdownWorker?: SsrMarkdownWorker
   markdownRendererOptions?: Omit<
@@ -45,6 +47,26 @@ export async function startShowRuntimeServer(
   dependencies: ShowRuntimeServerDependencies = {}
 ) {
   const host = options.host ?? "127.0.0.1"
+  if (host !== "127.0.0.1") throw new Error("Show Runtime requires IPv4 loopback")
+  const key = dependencies.transportKey ?? randomBytes(32).toString("hex")
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid Show Runtime transport configuration")
+  const header = "x-avibe-show-transport"
+  const authorize = (request: IncomingMessage) => {
+    // Consume the private hop header from both Node views and the raw pairs.
+    delete request.headers[header]
+    delete request.headersDistinct[header]
+    const raw = request.rawHeaders
+    let supplied: string | undefined
+    for (let i = 0; i < raw.length; i += 2) {
+      if (raw[i].toLowerCase() !== header) continue
+      if (supplied !== undefined) return false
+      supplied = raw[i + 1]
+      raw.splice(i, 2)
+      i -= 2
+    }
+    return supplied !== undefined && /^[a-f0-9]{64}$/.test(supplied) &&
+      timingSafeEqual(Buffer.from(supplied), Buffer.from(key))
+  }
   const port = options.port ?? 0
   const workspaceFingerprinter = dependencies.workspaceFingerprinter ?? createWorkspaceFingerprinter()
   const markdownRenderer = createMarkdownRenderer({
@@ -59,6 +81,10 @@ export async function startShowRuntimeServer(
     worker: dependencies.markdownWorker
   })
   const server = createServer(async (request, response) => {
+    if (!authorize(request)) {
+      response.writeHead(404).end()
+      return
+    }
     try {
       await routeRequest(
         runtime,
@@ -74,9 +100,15 @@ export async function startShowRuntimeServer(
       response.end(JSON.stringify({ error: error instanceof Error ? error.message : "Runtime error" }))
     }
   })
+  // Vite registers one upgrade listener per session. Only authenticated
+  // upgrades are emitted on this private, non-listening server.
+  const hmr = createServer()
+  server.on("upgrade", (request, socket, head) => {
+    if (!authorize(request) || !hmr.emit("upgrade", request, socket, head)) socket.destroy()
+  })
   const runtime = createShowRuntime({
     ...options,
-    server
+    server: hmr
   }, {
     async onSessionIdlePruned(sessionId) {
       await markdownRenderer.invalidateSession(sessionId)
@@ -89,6 +121,7 @@ export async function startShowRuntimeServer(
   return {
     runtime,
     server,
+    transportHeaders: () => ({ [header]: key }),
     url: `http://${host}:${(server.address() as AddressInfo).port}`,
     async close() {
       eventStreams.close()

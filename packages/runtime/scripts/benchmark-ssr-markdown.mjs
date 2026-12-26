@@ -87,7 +87,7 @@ async function render(target, expectedCache) {
   const phaseOffset = phaseTimings.length
   const started = performance.now()
   const response = await fetch(`${runtime.url}/sessions/${sessionId}/render-markdown`, {
-    headers: {
+    headers: { ...runtime.transportHeaders(),
       "x-avibe-show-protocol": "1",
       "x-avibe-show-context": "private",
       "x-vibe-show-base": `/show/${sessionId}/`,
