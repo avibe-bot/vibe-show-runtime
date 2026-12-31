@@ -249,7 +249,8 @@ Each warm session observes its workspace without idle polling:
 - **When idle (no open HMR consumers):** passive native `fs.watch` (recursive on macOS/Windows,
   non-recursive per non-excluded directory on Linux) delivers file notifications with zero
   periodic scans. It does not watch or scan the shared install, symlink targets outside the
-  workspace, `node_modules`, `.git`, `dist`, `build`, `.vite-cache`, or `.show-vendor`.
+  workspace, workspace-root `data/` (for `api/` handler persistence; nested `src/data/` stays
+  watched), `node_modules`, `.git`, `dist`, `build`, `.vite-cache`, or `.show-vendor`.
 - **When a Show Page is open (connected HMR WebSocket client):** native notifications trigger
   debounced updates, and a consumer-gated 1-second fallback scan keeps open pages fresh even on
   filesystems that silently drop native events. Disconnecting the last HMR client stops the
