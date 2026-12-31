@@ -28,7 +28,13 @@ export type ObserveWorkspaceOptions = {
 
 function normalizeForCompare(path: string): string {
   const normalized = resolve(path)
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized
+  return process.platform === "win32" || process.platform === "darwin"
+    ? normalized.toLowerCase()
+    : normalized
+}
+
+function isSamePath(left: string, right: string): boolean {
+  return normalizeForCompare(left) === normalizeForCompare(right)
 }
 
 function isWithinDir(candidate: string, dir: string): boolean {
@@ -45,6 +51,7 @@ function isExcludedNativeEvent(
   watchedDir: string,
   filename: string | Buffer | null | undefined,
   recursive: boolean,
+  dataDir: string,
   canonicalExclude?: string
 ): boolean {
   const name = typeof filename === "string" ? filename : filename ? String(filename) : ""
@@ -55,7 +62,9 @@ function isExcludedNativeEvent(
   } else if (excluded.has(name)) {
     return true
   }
-  if (canonicalExclude && isWithinDir(join(watchedDir, name), canonicalExclude)) return true
+  const target = join(watchedDir, name)
+  if (isStrictlyWithinDir(target, dataDir)) return true
+  if (canonicalExclude && isWithinDir(target, canonicalExclude)) return true
   return false
 }
 
@@ -64,6 +73,7 @@ function isExcludedNativeEvent(
 // part of the snapshot; authorized targets in the workspace are scanned once.
 export async function scanWorkspaceTree(workspace: string, excludeDir?: string): Promise<WorkspaceTree> {
   const root = await realpath(workspace)
+  const dataDir = join(root, "data")
   const resolvedExclude = excludeDir ? await realpath(excludeDir).catch(() => resolve(excludeDir)) : undefined
   const canonicalExclude = resolvedExclude && isStrictlyWithinDir(resolvedExclude, root) ? resolvedExclude : undefined
   const files: Snapshot = new Map()
@@ -77,7 +87,11 @@ export async function scanWorkspaceTree(workspace: string, excludeDir?: string):
     dirs.add(dir)
     for (const entry of entries) {
       const file = join(dir, entry.name)
-      if (excluded.has(entry.name) || (canonicalExclude && isWithinDir(file, canonicalExclude))) continue
+      if (
+        excluded.has(entry.name) ||
+        (entry.isDirectory() && isSamePath(file, dataDir)) ||
+        (canonicalExclude && isWithinDir(file, canonicalExclude))
+      ) continue
       try {
         if (entry.isDirectory()) await visit(file)
         else {
@@ -126,6 +140,7 @@ export function observeWorkspace(
   const canonicalExclude = resolvedExclude && isStrictlyWithinDir(resolvedExclude, initial.root) ? resolvedExclude : undefined
 
   const watchedRoot = initial.root
+  const dataDir = join(watchedRoot, "data")
   let previous = initial.files
   let requiresWarm = false
   let closed = false
@@ -208,7 +223,7 @@ export function observeWorkspace(
     try {
       const watcher = watchImpl(dir, { recursive, persistent: false }, (_eventType, filename) => {
         if (closed || requiresWarm) return
-        if (isExcludedNativeEvent(dir, filename, recursive, canonicalExclude)) return
+        if (isExcludedNativeEvent(dir, filename, recursive, dataDir, canonicalExclude)) return
         scheduleNativeScan()
       })
       watcher.on("error", (error) => {

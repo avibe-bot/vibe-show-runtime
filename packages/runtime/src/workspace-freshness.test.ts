@@ -8,6 +8,7 @@ import WebSocket from "ws"
 import type { ViteDevServer } from "vite"
 import { afterEach, expect, it } from "vitest"
 import { startShowRuntimeServer } from "./server.js"
+import { workspaceFingerprint } from "./workspace-fingerprint.js"
 import { observeWorkspace, scanWorkspaceTree, workspaceSnapshot } from "./workspace-freshness.js"
 
 const dependencyRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
@@ -519,3 +520,262 @@ it("reflects edits, adds, renames, and deletes made while consumers are closed a
   await writeFile(first, pageSource("after-prune"))
   expect(await (await get("src/pages/first.tsx")).text()).toContain('"after-prune"')
 }, 60_000)
+
+it("does not reload or re-warm Vite when an api handler writes to root data/, while keeping src/data/ and Markdown fingerprints live", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-watch-data-")))
+  const root = join(temp, "workspaces/notes")
+  const src = join(root, "src")
+  await mkdir(join(src, "pages"), { recursive: true })
+  await mkdir(join(src, "data"), { recursive: true })
+  await mkdir(join(root, "api"), { recursive: true })
+  await writeFile(join(src, "data/items.ts"), 'export const label = "v1"; if (import.meta.hot) import.meta.hot.accept()')
+  await writeFile(
+    join(src, "pages/index.tsx"),
+    'import { label } from "../data/items"\nexport default function Page() { return label }\nif (import.meta.hot) import.meta.hot.accept()\n'
+  )
+  await writeFile(join(src, "App.tsx"), 'export default function App() { return null }')
+  await writeFile(
+    join(root, "api/notes.ts"),
+    [
+      'import { mkdir, readFile, rm, writeFile } from "node:fs/promises"',
+      'import { join } from "node:path"',
+      'export async function GET(_req: Request, ctx: { session: { workspace: string } }) {',
+      '  const file = join(ctx.session.workspace, "data", "notes.json")',
+      '  try { return new Response(await readFile(file, "utf8"), { headers: { "content-type": "application/json" } }) }',
+      '  catch { return Response.json({ text: "" }) }',
+      '}',
+      'export async function POST(req: Request, ctx: { session: { workspace: string } }) {',
+      '  const dir = join(ctx.session.workspace, "data")',
+      '  await mkdir(dir, { recursive: true })',
+      '  const body = await req.json()',
+      '  await writeFile(join(dir, "notes.json"), JSON.stringify(body), "utf8")',
+      '  return Response.json({ ok: true, ...body })',
+      '}',
+      'export async function DELETE(_req: Request, ctx: { session: { workspace: string } }) {',
+      '  await rm(join(ctx.session.workspace, "data", "notes.json"), { force: true })',
+      '  return Response.json({ ok: true })',
+      '}',
+      ""
+    ].join("\n")
+  )
+
+  server = await startShowRuntimeServer({
+    workspaceRoot: join(temp, "workspaces"),
+    dependencyRoot,
+    cacheRoot: join(temp, "cache")
+  })
+  const base = `${server.url}/sessions/notes/app/`
+  const req = (path: string, init: RequestInit = {}) =>
+    fetch(base + path, { ...init, headers: { ...init.headers, ...server!.transportHeaders() } })
+
+  expect(await (await req("src/pages/index.tsx")).text()).toContain("items")
+  expect(await (await req("src/data/items.ts")).text()).toContain('"v1"')
+  const viteBefore = server.runtime.getSession("notes")!.vite!
+  expect(viteBefore.config.server.watch).toBeNull()
+
+  const messages: Array<{ type: string; updates?: Array<{ path: string }> }> = []
+  if (typeof WebSocket !== "undefined") {
+    const client = await (await req("@vite/client")).text()
+    const token = client.match(/const wsToken = "([^"]+)"/)?.[1]
+    expect(token).toBeTruthy()
+    ws = new WebSocket(`${server.url.replace("http:", "ws:")}${viteBefore.config.base}__vite_hmr?token=${token}`, "vite-hmr", { headers: server.transportHeaders() })
+    ws.addEventListener("message", (e) => messages.push(JSON.parse(String(e.data))))
+    await expect.poll(() => messages.some((m) => m.type === "connected")).toBe(true)
+    messages.length = 0
+  }
+
+  const fingerprintBefore = await workspaceFingerprint(root)
+
+  // Creating data/ and writing notes.json via api/ must not reload or recreate Vite.
+  const firstPost = await req("api/notes", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "first" })
+  })
+  expect(firstPost.status).toBe(200)
+  const secondPost = await req("api/notes", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "second" })
+  })
+  expect(secondPost.status).toBe(200)
+
+  // Wait past one consumer-fallback interval (1s) and fetch saved data back.
+  await new Promise((r) => setTimeout(r, 1_250))
+  expect(await (await req("api/notes")).json()).toEqual({ text: "second" })
+  expect(messages.filter((m) => m.type === "full-reload")).toEqual([])
+  expect(server.runtime.getSession("notes")!.vite).toBe(viteBefore)
+
+  // Agent Markdown rendering still observes changed data/ through workspaceFingerprint.
+  const fingerprintAfterWrite = await workspaceFingerprint(root)
+  expect(fingerprintAfterWrite).not.toBe(fingerprintBefore)
+
+  // Deleting inside data/ also must not reload or recreate Vite.
+  expect((await req("api/notes", { method: "DELETE" })).status).toBe(200)
+  await new Promise((r) => setTimeout(r, 1_250))
+  expect(messages.filter((m) => m.type === "full-reload")).toEqual([])
+  expect(server.runtime.getSession("notes")!.vite).toBe(viteBefore)
+
+  // Editing nested src/data/ must still update and notify connected clients.
+  await new Promise((r) => setTimeout(r, 20))
+  await writeFile(join(src, "data/items.ts"), 'export const label = "v2"; if (import.meta.hot) import.meta.hot.accept()')
+  if (ws) {
+    await expect.poll(
+      () => messages.some((m) => m.type === "full-reload" || m.updates?.some((u) => u.path === "/src/data/items.ts")),
+      { timeout: 8_000 }
+    ).toBe(true)
+  }
+  expect(await (await req("src/data/items.ts")).text()).toContain('"v2"')
+}, 60_000)
+
+it("handles root data/ case-insensitively on macOS/Windows and keeps symlinks, regular files named data, and src/data/ safe", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-watch-data-edge-")))
+
+  // 1. Real root data/ directory vs nested src/data/ (recursive and non-recursive).
+  const root = join(temp, "ws-dir")
+  const srcData = join(root, "src/data")
+  const rootData = join(root, "data")
+  await mkdir(srcData, { recursive: true })
+  await mkdir(join(rootData, "nested"), { recursive: true })
+  await writeFile(join(srcData, "items.ts"), 'export const items = ["a"]')
+  await writeFile(join(rootData, "state.json"), '{"count":1}')
+  await writeFile(join(rootData, "nested/app.db"), "db-bytes")
+
+  const tree = await scanWorkspaceTree(root)
+  expect([...tree.files.keys()]).toEqual([join(srcData, "items.ts")])
+  expect([...tree.dirs].sort()).toEqual([root, join(root, "src"), srcData].sort())
+
+  // Recursive mode: native events under data/ trigger zero scans; src/data/ still triggers scans.
+  const fakeRec = createFakeVite()
+  const srcDataFile = join(srcData, "items.ts")
+  fakeRec.modules.set(srcDataFile.replaceAll("\\", "/"), new Set([{}]))
+  const recRegistry = createFakeWatchRegistry()
+  let recScans = 0
+  const recObserver = observeWorkspace(root, "data-rec", fakeRec.vite, tree, undefined, {
+    watch: recRegistry.watch,
+    recursiveWatch: true,
+    scan: async (ws, ex) => { recScans += 1; return await scanWorkspaceTree(ws, ex) },
+    debounceMs: 10,
+    consumerFallbackMs: 50
+  })
+  try {
+    recRegistry.watchers[0]!.emitFsEvent("change", "data/state.json")
+    recRegistry.watchers[0]!.emitFsEvent("change", "data/nested/app.db")
+    if (process.platform === "darwin" || process.platform === "win32") {
+      recRegistry.watchers[0]!.emitFsEvent("change", "Data/state.json")
+      recRegistry.watchers[0]!.emitFsEvent("change", "DATA/nested/app.db")
+    }
+    await new Promise((r) => setTimeout(r, 60))
+    expect(recScans).toBe(0)
+
+    const recChanges: string[] = []
+    fakeRec.watcher.on("change", (file: string) => recChanges.push(file))
+    await new Promise((r) => setTimeout(r, 20))
+    await writeFile(srcDataFile, 'export const items = ["b"]')
+    recRegistry.watchers[0]!.emitFsEvent("change", "src/data/items.ts")
+    await expect.poll(() => recChanges.includes(srcDataFile), { timeout: 1_000 }).toBe(true)
+  } finally {
+    recObserver.close()
+  }
+
+  // Non-recursive mode (Linux): never attaches a watcher to root data/, still watches src/data/.
+  const fakeLinux = createFakeVite()
+  const linuxRegistry = createFakeWatchRegistry()
+  const linuxObserver = observeWorkspace(root, "data-linux", fakeLinux.vite, tree, undefined, {
+    watch: linuxRegistry.watch,
+    recursiveWatch: false,
+    debounceMs: 10,
+    consumerFallbackMs: 50
+  })
+  try {
+    expect(linuxRegistry.watchers.map((w) => w.dir).sort()).toEqual([root, join(root, "src"), srcData].sort())
+  } finally {
+    linuxObserver.close()
+  }
+
+  // 2. Mixed-case root Data/ directory: excluded on macOS and Windows, distinct on Linux.
+  const caseRoot = join(temp, "ws-case")
+  await mkdir(join(caseRoot, "Data"), { recursive: true })
+  await mkdir(join(caseRoot, "src"), { recursive: true })
+  await writeFile(join(caseRoot, "Data/state.json"), '{"v":1}')
+  await writeFile(join(caseRoot, "src/App.tsx"), "export default 1")
+  const caseTree = await scanWorkspaceTree(caseRoot)
+  if (process.platform === "darwin" || process.platform === "win32") {
+    expect([...caseTree.files.keys()]).toEqual([join(caseRoot, "src/App.tsx")])
+    expect(caseTree.dirs.has(join(caseRoot, "Data"))).toBe(false)
+  } else {
+    expect([...caseTree.files.keys()].sort()).toEqual([join(caseRoot, "Data/state.json"), join(caseRoot, "src/App.tsx")].sort())
+  }
+
+  // 3. Regular file named `data` at root: still tracked (only a data/ directory is excluded), and src/ stays watched.
+  const fileRoot = join(temp, "ws-file")
+  await mkdir(join(fileRoot, "src"), { recursive: true })
+  const dataFile = join(fileRoot, "data")
+  const fileApp = join(fileRoot, "src/App.tsx")
+  await writeFile(dataFile, "plain-file-v1")
+  await writeFile(fileApp, "export default 1")
+  const fileTree = await scanWorkspaceTree(fileRoot)
+  expect([...fileTree.files.keys()].sort()).toEqual([dataFile, fileApp].sort())
+
+  const fakeFile = createFakeVite()
+  const fileRegistry = createFakeWatchRegistry()
+  const fileObserver = observeWorkspace(fileRoot, "data-file", fakeFile.vite, fileTree, undefined, {
+    watch: fileRegistry.watch,
+    recursiveWatch: true,
+    debounceMs: 10,
+    consumerFallbackMs: 50
+  })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+    await writeFile(dataFile, "plain-file-v2")
+    fileRegistry.watchers[0]!.emitFsEvent("change", "data")
+    await expect.poll(() => fakeFile.sent, { timeout: 1_000 }).toContainEqual({ type: "full-reload" })
+    expect(await fileObserver.check()).toBe(false)
+  } finally {
+    fileObserver.close()
+  }
+
+  // 4. Symlinks named `data` (pointing to src/, workspace root ., or outside the page):
+  // recorded only as a symlink entry, never traversed, and never unwatch src/ or anything else.
+  const outside = join(temp, "outside-target")
+  await mkdir(outside, { recursive: true })
+  await writeFile(join(outside, "secret.txt"), "outside")
+
+  for (const [label, targetFor] of [
+    ["to-src", (ws: string) => join(ws, "src")],
+    ["to-root", (ws: string) => ws],
+    ["to-outside", () => outside]
+  ] as const) {
+    const linkRoot = join(temp, `ws-link-${label}`)
+    await mkdir(join(linkRoot, "src"), { recursive: true })
+    const linkApp = join(linkRoot, "src/App.tsx")
+    await writeFile(linkApp, 'export default "before"')
+    await symlink(targetFor(linkRoot), join(linkRoot, "data"), process.platform === "win32" ? "junction" : "dir")
+
+    const linkTree = await scanWorkspaceTree(linkRoot)
+    // Link entry itself is tracked, target's children are never duplicated or unwatched.
+    expect([...linkTree.files.keys()].sort()).toEqual([join(linkRoot, "data"), linkApp].sort())
+    expect(linkTree.files.get(join(linkRoot, "data"))?.link).toBe(true)
+    expect(linkTree.dirs.has(join(linkRoot, "src"))).toBe(true)
+
+    const fakeLink = createFakeVite()
+    fakeLink.modules.set(linkApp.replaceAll("\\", "/"), new Set([{}]))
+    const linkRegistry = createFakeWatchRegistry()
+    const linkChanges: string[] = []
+    fakeLink.watcher.on("change", (file: string) => linkChanges.push(file))
+    const linkObserver = observeWorkspace(linkRoot, `data-link-${label}`, fakeLink.vite, linkTree, undefined, {
+      watch: linkRegistry.watch,
+      recursiveWatch: true,
+      debounceMs: 10,
+      consumerFallbackMs: 50
+    })
+    try {
+      await new Promise((r) => setTimeout(r, 20))
+      await writeFile(linkApp, 'export default "after"')
+      linkRegistry.watchers[0]!.emitFsEvent("change", "src/App.tsx")
+      await expect.poll(() => linkChanges.includes(linkApp), { timeout: 1_000 }).toBe(true)
+    } finally {
+      linkObserver.close()
+    }
+  }
+})
