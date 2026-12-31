@@ -115,14 +115,32 @@ async function fileBoundaryRoots(paths: string[]): Promise<string[]> {
   return [...new Set(roots.flat())]
 }
 
+const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin"
+const VITE_TRANSFORM_QUERY_KEYS = new Set([
+  "raw",
+  "import",
+  "url",
+  "inline",
+  "worker",
+  "sharedworker",
+  "direct",
+  "html-proxy"
+])
+
 function workspaceFsDenyPatterns(workspaceRoots: string[]): string[] {
   return [
     ...SENSITIVE_FS_DENY_PATTERNS,
-    // Scope the general dot-segment rules to the workspace. Runtime installs and
-    // shared dependencies legitimately live below dot directories such as ~/.avibe.
+    // Scope the general dot-segment and root data/ rules to the workspace.
+    // Runtime installs and shared dependencies legitimately live below dot
+    // directories such as ~/.avibe; nested src/data/ and public/data/ stay allowed.
     ...workspaceRoots.flatMap((root) => {
       const workspaceGlob = escapeViteGlobPath(normalizePath(root))
-      return [`${workspaceGlob}/**/.*`, `${workspaceGlob}/**/.*/**`]
+      return [
+        `${workspaceGlob}/**/.*`,
+        `${workspaceGlob}/**/.*/**`,
+        `${workspaceGlob}/data`,
+        `${workspaceGlob}/data/**`
+      ]
     })
   ]
 }
@@ -137,10 +155,14 @@ function workspaceFileBoundaryPlugin(boundary: WorkspaceFileBoundary): Plugin {
     enforce: "pre",
     apply: "serve",
     async load(id) {
-      if (
-        this.environment.name !== SSR_MARKDOWN_ENVIRONMENT ||
-        id.startsWith("\0")
-      ) return null
+      if (id.startsWith("\0")) return null
+      if (this.environment.name === "client") {
+        if (await isDeniedClientDataModuleTarget(id, boundary)) {
+          throw new Error("Show Page workspace data/ is not served to browsers")
+        }
+        return null
+      }
+      if (this.environment.name !== SSR_MARKDOWN_ENVIRONMENT) return null
       if (await isDeniedSsrModuleTarget(id, boundary)) {
         throw new Error("Show Page SSR module access was denied by the workspace boundary")
       }
@@ -281,7 +303,7 @@ function cacheableCanonicalLookup(
 function sameFilesystemPath(left: string, right: string): boolean {
   const normalizedLeft = normalizePath(resolve(left))
   const normalizedRight = normalizePath(resolve(right))
-  return process.platform === "win32"
+  return CASE_INSENSITIVE_FS
     ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
     : normalizedLeft === normalizedRight
 }
@@ -319,6 +341,20 @@ function ssrModuleFilePath(rawId: string): string | undefined {
   return isAbsolute(id) ? resolve(id) : undefined
 }
 
+async function isDeniedClientDataModuleTarget(
+  rawId: string,
+  boundary: WorkspaceFileBoundary
+): Promise<boolean> {
+  const filePath = ssrModuleFilePath(rawId)
+  if (!filePath) return false
+  const logicalRelative = relativeWithin(boundary.workspaceRoots, filePath)
+  if (logicalRelative !== undefined && isRootDataRelativePath(normalizePath(logicalRelative))) return true
+  const canonical = await realpath(filePath).catch(() => undefined)
+  if (!canonical) return false
+  const canonicalRelative = relativeWithin(boundary.workspaceRoots, canonical)
+  return canonicalRelative !== undefined && isRootDataRelativePath(normalizePath(canonicalRelative))
+}
+
 async function isDeniedWorkspaceRequest(rawUrl: string | undefined, boundary: WorkspaceFileBoundary): Promise<boolean> {
   const pathname = decodeRequestPath(rawUrl)
   if (pathname === undefined) return true
@@ -326,12 +362,27 @@ async function isDeniedWorkspaceRequest(rawUrl: string | undefined, boundary: Wo
   if (pathname.startsWith("/@fs/")) {
     const filePath = viteFsRequestPath(pathname)
     const workspaceRelative = relativeWithin(boundary.workspaceRoots, filePath)
-    if (workspaceRelative !== undefined && hasDeniedWorkspaceSegment(normalizePath(workspaceRelative))) return true
+    if (workspaceRelative !== undefined) {
+      const normalized = normalizePath(workspaceRelative)
+      if (hasDeniedWorkspaceSegment(normalized) || isRootDataRelativePath(normalized)) return true
+    }
     const target = await realpath(filePath).catch(() => undefined)
     return target ? isDeniedResolvedTarget(target, boundary, boundary.requestAllowedRoots) : true
   }
 
   if (hasDeniedWorkspaceSegment(pathname)) return true
+
+  // Workspace-root `data/` holds runtime files written by `api/` handlers and is
+  // never served directly. Keep `public/data/*` readable on plain static requests
+  // when a real non-denied file exists under `public/`, while rejecting Vite
+  // transform queries (?raw, ?import, ?url, ...) that resolve against workspace root.
+  if (isRootDataRelativePath(pathname)) {
+    if (hasViteTransformQuery(rawUrl)) return true
+    const publicTarget = await workspacePublicFileTarget(pathname, boundary.workspace)
+    if (!publicTarget) return true
+    return isDeniedResolvedTarget(publicTarget, boundary, boundary.requestAllowedRoots)
+  }
+
   const target = await workspaceRequestFileTarget(pathname, boundary.workspace)
   return target ? isDeniedResolvedTarget(target, boundary, boundary.requestAllowedRoots) : false
 }
@@ -343,6 +394,18 @@ function viteFsRequestPath(pathname: string): string {
   // Windows drive paths are already absolute without a leading slash.
   const absolutePath = isAbsolute(rawPath) ? rawPath : `/${rawPath}`
   return resolve(absolutePath)
+}
+
+async function workspacePublicFileTarget(pathname: string, workspace: string): Promise<string | undefined> {
+  const relativePath = pathname.replace(/^\/+/, "")
+  if (!relativePath) return undefined
+  try {
+    const target = await realpath(resolve(workspace, "public", relativePath))
+    if ((await stat(target)).isFile()) return target
+  } catch {
+    // No matching static file under public/.
+  }
+  return undefined
 }
 
 async function workspaceRequestFileTarget(pathname: string, workspace: string): Promise<string | undefined> {
@@ -372,7 +435,8 @@ function isDeniedResolvedTarget(
 ): boolean {
   const workspaceRelative = relativeWithin(boundary.workspaceRoots, target)
   if (workspaceRelative !== undefined) {
-    return hasDeniedWorkspaceSegment(normalizePath(workspaceRelative))
+    const normalized = normalizePath(workspaceRelative)
+    return hasDeniedWorkspaceSegment(normalized) || isRootDataRelativePath(normalized)
   }
   const allowedRelative = relativeWithin(allowedRoots, target)
   if (allowedRelative !== undefined) {
@@ -382,8 +446,12 @@ function isDeniedResolvedTarget(
 }
 
 function relativeWithin(roots: string[], target: string): string | undefined {
+  const normalizedTarget = resolve(target)
+  const compareTarget = CASE_INSENSITIVE_FS ? normalizedTarget.toLowerCase() : normalizedTarget
   for (const root of roots) {
-    const candidate = relative(root, target)
+    const normalizedRoot = resolve(root)
+    const compareRoot = CASE_INSENSITIVE_FS ? normalizedRoot.toLowerCase() : normalizedRoot
+    const candidate = relative(compareRoot, compareTarget)
     if (candidate === "" || (
       candidate !== ".." &&
       !candidate.startsWith(`..${sep}`) &&
@@ -399,7 +467,10 @@ function decodeRequestPath(rawUrl: string | undefined): string | undefined {
   if (!rawUrl) return "/"
   let pathname: string
   try {
-    pathname = new URL(rawUrl, "http://show-runtime.local").pathname
+    // Collapse multiple leading slashes so `//data/x.json` cannot be parsed as a
+    // scheme-relative host `data` with pathname `/x.json`.
+    const normalizedUrl = rawUrl.startsWith("/") ? `/${rawUrl.replace(/^\/+/, "")}` : rawUrl
+    pathname = new URL(normalizedUrl, "http://show-runtime.local").pathname
     // Decode more than once so nested encodings cannot turn into traversal or a
     // dot segment in a later middleware layer.
     for (let pass = 0; pass < 3; pass += 1) {
@@ -411,6 +482,29 @@ function decodeRequestPath(rawUrl: string | undefined): string | undefined {
     return undefined
   }
   return pathname.replace(/\\/g, "/")
+}
+
+function isRootDataSegment(segment: string): boolean {
+  return CASE_INSENSITIVE_FS ? segment.toLowerCase() === "data" : segment === "data"
+}
+
+function isRootDataRelativePath(path: string): boolean {
+  const first = path.split("/").filter(Boolean)[0]
+  return first !== undefined && isRootDataSegment(first)
+}
+
+function hasViteTransformQuery(rawUrl: string | undefined): boolean {
+  if (!rawUrl || !rawUrl.includes("?")) return false
+  try {
+    const normalizedUrl = rawUrl.startsWith("/") ? `/${rawUrl.replace(/^\/+/, "")}` : rawUrl
+    const params = new URL(normalizedUrl, "http://show-runtime.local").searchParams
+    for (const key of params.keys()) {
+      if (VITE_TRANSFORM_QUERY_KEYS.has(key.toLowerCase())) return true
+    }
+  } catch {
+    return true
+  }
+  return false
 }
 
 function hasDeniedWorkspaceSegment(path: string): boolean {
