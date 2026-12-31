@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events"
 import type { FSWatcher, WatchListener, WatchOptionsWithStringEncoding } from "node:fs"
 import { access, chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises"
+import { request as httpRequest } from "node:http"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -779,3 +780,156 @@ it("handles root data/ case-insensitively on macOS/Windows and keeps symlinks, r
     }
   }
 })
+
+it("denies direct HTTP access to workspace-root data/ while keeping api/, src/data/, and public/data/ readable", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-data-http-")))
+  const root = join(temp, "workspaces/vaulted")
+  await mkdir(join(root, "src/pages"), { recursive: true })
+  await mkdir(join(root, "src/data"), { recursive: true })
+  await mkdir(join(root, "public/data"), { recursive: true })
+  await mkdir(join(root, "data"), { recursive: true })
+  await mkdir(join(root, "api"), { recursive: true })
+
+  const secretFile = join(root, "data/x.json")
+  await writeFile(secretFile, JSON.stringify({ secret: "top-secret-data" }))
+  await writeFile(join(root, "data/app.db"), "sqlite-secret-bytes")
+  await writeFile(join(root, "public/data/pub.json"), JSON.stringify({ public: "pub-data-ok" }))
+  await writeFile(join(root, "src/data/items.ts"), 'export const label = "src-data-ok"')
+  await writeFile(join(root, "src/pages/index.tsx"), 'export default function Page() { return <main>ok</main> }')
+  await writeFile(join(root, "src/App.tsx"), 'export default function App() { return null }')
+  await writeFile(
+    join(root, "api/notes.ts"),
+    [
+      'import { readFile } from "node:fs/promises"',
+      'import { join } from "node:path"',
+      'export async function GET(_req: Request, ctx: { session: { workspace: string } }) {',
+      '  return new Response(await readFile(join(ctx.session.workspace, "data", "x.json"), "utf8"), {',
+      '    headers: { "content-type": "application/json" }',
+      '  })',
+      '}',
+      ""
+    ].join("\n")
+  )
+
+  if (process.platform !== "win32") {
+    await symlink("data/x.json", join(root, "leak-root.json"))
+    await symlink("../data/x.json", join(root, "public/leak-public.json"))
+    await symlink("../../data/x.json", join(root, "public/data/leak-pubdata.json"))
+    await symlink("../data/x.json", join(root, "src/leak-src.json"))
+  }
+
+  server = await startShowRuntimeServer({
+    workspaceRoot: join(temp, "workspaces"),
+    dependencyRoot,
+    cacheRoot: join(temp, "cache")
+  })
+  const base = `${server.url}/sessions/vaulted/app/`
+  const get = (path: string, extraHeaders: Record<string, string> = {}) =>
+    fetch(base + path, { headers: { ...extraHeaders, ...server!.transportHeaders() } })
+
+  // Warm session first via ordinary app module.
+  expect(await (await get("src/data/items.ts")).text()).toContain("src-data-ok")
+
+  const posixSecret = secretFile.replaceAll("\\", "/").replace(/^\/+/, "")
+  const posixUpperSecret = posixSecret.replace(/\/data\/x\.json$/, "/Data/x.json")
+  const posixEncodedSlashSecret = posixSecret.replace(/\/data\/x\.json$/, "/data%2Fx.json")
+
+  const deniedPaths = [
+    "data/x.json",
+    "data/app.db",
+    "data/x.json?raw",
+    "data/x.json?import",
+    "data/x.json?url",
+    "data/x.json?inline",
+    "Data/x.json",
+    "DATA/x.json",
+    "%64ata/x.json",
+    "%2564ata/x.json",
+    "data%2Fx.json",
+    "data%2fx.json",
+    "data%252Fx.json",
+    "data%5Cx.json",
+    "%64ata%2Fx.json",
+    "src/../data/x.json",
+    "src/..%2Fdata/x.json",
+    "public/../data/x.json",
+    "public/..%2Fdata/x.json",
+    "/data/x.json",
+    `@fs/${posixSecret}`,
+    `@fs/${posixSecret}?raw`,
+    `@fs/${posixSecret}?import`,
+    `@fs/${posixSecret}?url`,
+    `@fs/${posixUpperSecret}`,
+    `@fs/${posixEncodedSlashSecret}`,
+    "data/pub.json?raw",
+    "data/pub.json?import",
+    "data/pub.json?url",
+    ...(process.platform !== "win32"
+      ? ["leak-root.json", "leak-public.json", "data/leak-pubdata.json", "src/leak-src.json", "src/leak-src.json?raw"]
+      : [])
+  ]
+
+  for (const context of ["private", "shared"] as const) {
+    const headers = { "x-avibe-show-context": context }
+    for (const path of deniedPaths) {
+      const res = await get(path, headers)
+      const body = await res.text()
+      expect(res.status, `${context} ${path}`).toBe(404)
+      expect(body, `${context} ${path}`).not.toContain("top-secret-data")
+      expect(body, `${context} ${path}`).not.toContain("sqlite-secret-bytes")
+    }
+
+    // The page's own api/ handler, src/data/, and public/data/ continue to work.
+    const apiRes = await get("api/notes", headers)
+    expect(apiRes.status).toBe(200)
+    expect(await apiRes.json()).toEqual({ secret: "top-secret-data" })
+
+    const srcDataRes = await get("src/data/items.ts", headers)
+    expect(srcDataRes.status).toBe(200)
+    expect(await srcDataRes.text()).toContain("src-data-ok")
+
+    const pubDataRes = await get("data/pub.json", headers)
+    expect(pubDataRes.status).toBe(200)
+    expect(await pubDataRes.json()).toEqual({ public: "pub-data-ok" })
+
+    const pubDataVersioned = await get("data/pub.json?v=1", headers)
+    expect(pubDataVersioned.status).toBe(200)
+    expect(await pubDataVersioned.json()).toEqual({ public: "pub-data-ok" })
+  }
+
+  // Raw HTTP wire checks (without fetch client-side path normalization) for traversal,
+  // double-slash, uppercase, and encoded-slash paths.
+  const parsedUrl = new URL(server.url)
+  const rawGet = (rawPath: string) => new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      {
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port,
+        method: "GET",
+        path: rawPath,
+        headers: server!.transportHeaders()
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on("data", (chunk: Buffer) => chunks.push(chunk))
+        res.on("end", () => resolveReq({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }))
+      }
+    )
+    req.on("error", rejectReq)
+    req.end()
+  })
+
+  for (const rawPath of [
+    "/sessions/vaulted/app/src/../data/x.json",
+    "/sessions/vaulted/app/public/../data/x.json",
+    "/sessions/vaulted/app//data/x.json",
+    "/sessions/vaulted/app/data%2Fx.json",
+    "/sessions/vaulted/app/src/..%2Fdata/x.json",
+    "/sessions/vaulted/app/%64ata/x.json",
+    "/sessions/vaulted/app/DATA/x.json"
+  ]) {
+    const res = await rawGet(rawPath)
+    expect(res.status, rawPath).toBe(404)
+    expect(res.body, rawPath).not.toContain("top-secret-data")
+  }
+}, 60_000)

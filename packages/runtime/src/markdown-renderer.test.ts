@@ -2010,12 +2010,29 @@ describe("SSR Markdown endpoint", () => {
     expect(afterSuspend.headers.get("x-avibe-render-cache")).toBe("miss")
   }, 60_000)
 
-  it("still invalidates cached Markdown and renders updated root data/ without re-warming Vite", async () => {
+  it("invalidates cached Markdown on root data/ writes without re-warming Vite and refuses SSR imports from data/", async () => {
     const runtime = await startFixtureServer(["semantic"])
     const workspace = join(runtime.workspaceRoot, "semantic")
     const dataDir = join(workspace, "data")
     await mkdir(dataDir, { recursive: true })
     await writeFile(join(dataDir, "status.json"), JSON.stringify({ note: "alpha-record" }))
+
+    const url = markdownUrl(runtime.url, "semantic")
+    const first = await fetch(url)
+    expect(first.status, await first.clone().text()).toBe(200)
+    expect(first.headers.get("x-avibe-render-cache")).toBe("miss")
+    expect((await fetch(url)).headers.get("x-avibe-render-cache")).toBe("hit")
+    const viteBefore = runtime.runtime.getSession("semantic")?.vite
+    expect(viteBefore).toBeDefined()
+
+    await writeFile(join(dataDir, "status.json"), JSON.stringify({ note: "beta-record" }))
+
+    const updated = await fetch(url)
+    expect(updated.status, await updated.clone().text()).toBe(200)
+    expect(updated.headers.get("x-avibe-render-cache")).toBe("miss")
+    expect(runtime.runtime.getSession("semantic")?.vite).toBe(viteBefore)
+
+    // Importing workspace-root data/ in SSR Markdown must be refused by the workspace boundary.
     await writeFile(
       join(workspace, "src", "pages", "index.tsx"),
       [
@@ -2026,23 +2043,9 @@ describe("SSR Markdown endpoint", () => {
         ""
       ].join("\n")
     )
-
-    const url = markdownUrl(runtime.url, "semantic")
-    const first = await fetch(url)
-    expect(first.status, await first.clone().text()).toBe(200)
-    expect(first.headers.get("x-avibe-render-cache")).toBe("miss")
-    expect(await first.text()).toContain("alpha-record")
-    expect((await fetch(url)).headers.get("x-avibe-render-cache")).toBe("hit")
-    const viteBefore = runtime.runtime.getSession("semantic")?.vite
-    expect(viteBefore).toBeDefined()
-
-    await writeFile(join(dataDir, "status.json"), JSON.stringify({ note: "beta-record" }))
-
-    const updated = await fetch(url)
-    expect(updated.status, await updated.clone().text()).toBe(200)
-    expect(updated.headers.get("x-avibe-render-cache")).toBe("miss")
-    expect(await updated.text()).toContain("beta-record")
-    expect(runtime.runtime.getSession("semantic")?.vite).toBe(viteBefore)
+    const denied = await fetch(url)
+    expect(denied.status).toBe(502)
+    expect(await denied.text()).not.toContain("beta-record")
   }, 60_000)
 
   it("uses the 30-second TTL as a backstop without extending it on hits", async () => {
