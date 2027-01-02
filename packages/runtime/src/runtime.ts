@@ -31,7 +31,7 @@ import {
   ssrMarkdownEntryPlugin
 } from "./ssr-markdown-entry-plugin.js"
 import { registerSsrModuleValidationInvalidator } from "./ssr-module-validation-cache.js"
-import { observeWorkspace, scanWorkspaceTree } from "./workspace-freshness.js"
+import { observeWorkspace, scanWorkspaceTree, workspaceRevisions } from "./workspace-freshness.js"
 import { ensureSessionTemplate } from "./templates.js"
 import { createVendorExternalizePlugins, isProvidedVendorSpecifier } from "./vendor-externalize-plugin.js"
 import {
@@ -149,7 +149,10 @@ function escapeViteGlobPath(path: string): string {
   return path.replace(/([\\*?[\]{}()!+@])/g, "\\$1")
 }
 
-function workspaceFileBoundaryPlugin(boundary: WorkspaceFileBoundary): Plugin {
+function workspaceFileBoundaryPlugin(
+  boundary: WorkspaceFileBoundary,
+  trackPublic: (pathname: string) => Promise<void> | undefined
+): Plugin {
   return {
     name: "avibe-show-workspace-file-boundary",
     enforce: "pre",
@@ -176,8 +179,10 @@ function workspaceFileBoundaryPlugin(boundary: WorkspaceFileBoundary): Plugin {
       // request boundary in front of every Vite serving path so public assets and
       // transformed/root files follow the same policy.
       server.middlewares.use((request, response, next) => {
-        void isDeniedWorkspaceRequest(request.url, boundary).then((denied) => {
+        void isDeniedWorkspaceRequest(request.url, boundary).then(async (denied) => {
           if (!denied) {
+            const pathname = decodeRequestPath(request.url)
+            if (pathname && !pathname.startsWith("/@")) await trackPublic(pathname)
             next()
             return
           }
@@ -570,6 +575,7 @@ export function createShowRuntime(
 
   const retryLiveRefresh = new WeakSet<ShowSession>()
   const observers = new WeakMap<ViteDevServer, ReturnType<typeof observeWorkspace>>()
+  const checkedDependencies = new WeakMap<ViteDevServer, string>()
 
   async function ensureSession(sessionId: string, basePath?: string): Promise<ShowSessionStatus> {
     const started = performance.now()
@@ -622,10 +628,13 @@ export function createShowRuntime(
     }
 
     if (!await observers.get(vite)?.check()) return false
-    const dependencySignature = await sourceDependencySignature(
-      session.workspace,
-      options.uiPackageName ?? "@avibe/show-ui"
-    )
+    // The observer already checked all graph inputs. Don't re-read and parse
+    // every reachable source twice for every module in an unchanged graph.
+    const revision = workspaceRevisions.get(vite)!
+    const dependencySignature = checkedDependencies.get(vite) === revision
+      ? session.dependencySignature
+      : await sourceDependencySignature(session.workspace, options.uiPackageName ?? "@avibe/show-ui")
+    if (dependencySignature === session.dependencySignature) checkedDependencies.set(vite, revision)
     return session.state === "active" &&
       session.vite === vite &&
       !session.closing &&
@@ -842,6 +851,7 @@ export function createShowRuntime(
       sharedDependencies.sharedNodeModules,
       fileBoundary
     )
+    let observer: ReturnType<typeof observeWorkspace> | undefined
     const viteConfig = {
       // The outer runtime owns the Show Page SPA fallback. Vite's default `spa`
       // middleware also rewrites missing assets and reserved paths to index.html,
@@ -866,7 +876,7 @@ export function createShowRuntime(
         }
       },
       plugins: [
-        workspaceFileBoundaryPlugin(fileBoundary),
+        workspaceFileBoundaryPlugin(fileBoundary, (path) => observer?.trackPublic(path)),
         ssrMarkdownEntryPlugin(),
         vendorImportMapPlugin(bundle),
         ...createVendorExternalizePlugins(providedSpecifiers),
@@ -944,7 +954,8 @@ export function createShowRuntime(
       const excludedCache = await realpath(dirname(cacheDir))
       const baseline = await scanWorkspaceTree(session.workspace, excludedCache)
       session.vite = await createViteServer(viteConfig)
-      observers.set(session.vite, observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache))
+      observer = observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache)
+      observers.set(session.vite, observer)
       registerSsrModuleValidationInvalidator(
         session.vite,
         (changedPath) => {

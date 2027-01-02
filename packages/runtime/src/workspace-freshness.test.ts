@@ -66,7 +66,7 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   expect(await (await get("src/sheet.css", { accept: "text/css", "if-none-match": style.headers.get("etag")! })).text()).toContain(".edited")
   expect(await (await get("asset.txt?discount=50%")).text()).toBe("unchanged")
 
-  const messages: Array<{ type: string; updates?: Array<{ path: string }> }> = []
+  const messages: Array<{ type: string; event?: string; data?: { paths: string[] }; updates?: Array<{ path: string }> }> = []
   // Node 20's WebSocket is behind a flag; all three Node 22 CI jobs exercise it.
   async function connect() {
     if (typeof WebSocket === "undefined") return
@@ -80,9 +80,20 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
     await expect.poll(() => messages.some((m) => m.type === "connected")).toBe(true)
   }
   await connect()
-  await (await get("widget.js")).text()
+  const generation = server.runtime.getSession("test")!.vite!
+  expect(await (await get("widget.js")).text()).toContain("widget = 1")
+  await mkdir(join(root, "public/other"))
+  const foreign = join(root, "public/other/new.js")
+  await writeFile(foreign, "window.other = 1")
+  // Even if Vite already indexed public/, a newly published URL works on
+  // its first request. It must not evict the reader's HMR connection.
+  expect(await (await get("other/new.js")).text()).toBe("window.other = 1")
+  expect(server.runtime.getSession("test")!.vite).toBe(generation)
   await writeFile(join(root, "public/widget.js"), "window.widget = 2")
-  if (ws) await expect.poll(() => messages.some((m) => m.type === "full-reload"), { timeout: 8_000 }).toBe(true)
+  if (ws) await expect.poll(() => messages.find((m) => m.event === "avibe:public-change")?.data?.paths, { timeout: 8_000 }).toEqual(["/widget.js"])
+  expect(messages.some((m) => m.type === "full-reload")).toBe(false)
+  expect(await (await get("widget.js")).text()).toContain("widget = 2")
+  expect(server.runtime.getSession("test")!.vite).toBe(generation)
   messages.length = 0
   // Same size, older mtime, atomic rename: Chokidar polling misses this save.
   await writeFile(join(temp, "replacement"), pageSource("final!"))
@@ -158,6 +169,29 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
     expect(await (await get("src/alias.tsx")).text()).toContain("function App()")
   }
 }, 90_000)
+
+it("never walks the published archive or reacts to an unused publication", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-public-")))
+  const archive = join(temp, "public", "other")
+  await mkdir(archive, { recursive: true })
+  await writeFile(join(archive, "bundle.js"), "one")
+  const tree = await scanWorkspaceTree(temp)
+  expect([...tree.dirs]).toEqual([temp])
+  expect(tree.files.size).toBe(0)
+  const fake = createFakeVite()
+  const registry = createFakeWatchRegistry()
+  const observer = observeWorkspace(temp, "archive", fake.vite, tree, undefined, { watch: registry.watch, recursiveWatch: true })
+  try {
+    await writeFile(join(archive, "two.html"), "two")
+    await rm(join(archive, "bundle.js"))
+    registry.watchers[0]!.emitFsEvent("rename", "public/other/two.html")
+    expect(await observer.check()).toBe(true)
+    expect(fake.sent).toEqual([])
+    expect(fake.invalidated.count).toBe(0)
+  } finally {
+    observer.close()
+  }
+})
 
 it("does not scan dependencies, caches, generated output, or external directory links", async () => {
   temp = await realpath(await mkdtemp(join(tmpdir(), "show-watch-scope-")))
@@ -377,9 +411,19 @@ it("manages per-directory watchers cleanly on non-recursive platforms and closes
     srcWatcher.emitFsEvent("rename", "components")
     await expect.poll(() => registry.watchers.find((w) => w.dir === emptyDir)?.closed, { timeout: 1_000 }).toBe(true)
 
-    // Structural change (adding a file) sets requiresWarm, releases all watchers, and reloads reconnecting clients.
-    await writeFile(join(src, "NewPage.tsx"), "export default 2")
+    // Publishing an unrelated file is not a global generation change.
+    const added = join(src, "NewPage.tsx")
+    const additions: string[] = []
+    fake.watcher.on("add", (file) => additions.push(file))
+    await writeFile(added, "export default 2")
     srcWatcher.emitFsEvent("rename", "NewPage.tsx")
+    await expect.poll(() => additions).toEqual([added])
+    expect(fake.sent).toEqual([])
+    expect(await observer.check()).toBe(true)
+
+    // New resolver metadata still releases all watchers and reloads reconnecting clients.
+    await writeFile(join(src, "package.json"), "{}")
+    srcWatcher.emitFsEvent("rename", "package.json")
     await expect.poll(() => registry.watchers.every((w) => w.closed), { timeout: 1_000 }).toBe(true)
     expect(fake.sent).toContainEqual({ type: "full-reload" })
     expect(await observer.check()).toBe(false)
