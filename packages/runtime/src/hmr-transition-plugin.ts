@@ -1,5 +1,6 @@
-import type { Plugin } from "vite"
+import type { Plugin, ViteDevServer } from "vite"
 import { fallbackRecoveryCss, injectFallbackRecovery } from "./fallback-recovery.js"
+import { SOURCE_EVENT, sourceLine } from "./steady-socket.js"
 
 const clientModuleId = "virtual:avibe-show-hmr-transition-client"
 const resolvedClientModuleId = `\0${clientModuleId}`
@@ -7,18 +8,22 @@ const resolvedClientModuleId = `\0${clientModuleId}`
 export function showHmrTransitionPlugin(options: { fallbackDelaySeconds?: number } = {}): Plugin {
   const fallbackDelaySeconds = options.fallbackDelaySeconds
   let base = "/"
+  let server: ViteDevServer | undefined
   return {
     name: "avibe-show-hmr-transition",
     apply: "serve",
     configResolved(config) {
       base = config.base.endsWith("/") ? config.base : `${config.base}/`
     },
+    configureServer(created) {
+      server = created
+    },
     resolveId(id) {
       if (id === clientModuleId) return resolvedClientModuleId
       return null
     },
     load(id) {
-      if (id === resolvedClientModuleId) return hmrTransitionScript()
+      if (id === resolvedClientModuleId) return hmrTransitionScript(sourceLine(server))
       return null
     },
     transformIndexHtml(html) {
@@ -80,9 +85,17 @@ html.avs-hmr-debug.avs-hmr-updated body {
 `
 }
 
-function hmrTransitionScript() {
+function hmrTransitionScript(source: string) {
   return `
 const hot = import.meta.hot;
+const source = ${JSON.stringify(source)};
+
+if (hot && source && typeof window !== "undefined") {
+  const here = new URL(import.meta.url);
+  window.__avibeShowSource = { url: here.origin + here.pathname, stamp: source.split(":")[1] };
+  hot.on(${JSON.stringify(SOURCE_EVENT)}, ({ stamp }) => { window.__avibeShowSource.stamp = stamp; });
+}
+
 let overlayTimer;
 const debugEnabled =
   typeof window !== "undefined" &&

@@ -1,14 +1,17 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { watch as fsWatch, type FSWatcher, type WatchListener, type WatchOptionsWithStringEncoding } from "node:fs"
 import { lstat, readdir, realpath } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ViteDevServer } from "vite"
+import { SOURCE_EVENT, sourceStamps } from "./steady-socket.js"
 
 export const workspaceRevisions = new WeakMap<ViteDevServer, string>()
 const CONSUMER_FALLBACK_POLL_MS = 1_000
 const NATIVE_DEBOUNCE_MS = 25
+/** Vite sends the updates of a change after its own asynchronous work; the stamp of the change goes after them. */
+const SOURCE_TOLD_MS = 1_000
 const excluded = new Set(["node_modules", ".git", "dist", "build", ".vite-cache", ".show-vendor"])
-type FileStamp = { identity: string; mtime: bigint; link: boolean }
+type FileStamp = { identity: string; mtime: bigint; link: boolean; content?: string }
 export type Snapshot = Map<string, FileStamp>
 export type WorkspaceTree = { root: string; files: Snapshot; dirs: Set<string>; excludeDir?: string }
 
@@ -24,6 +27,17 @@ export type ObserveWorkspaceOptions = {
   scan?: (workspace: string, excludeDir?: string) => Promise<WorkspaceTree>
   debounceMs?: number
   consumerFallbackMs?: number
+  /** What else a page is made of: the shared vendor bundle. */
+  vendor?: string
+}
+
+/** The same files and the same vendor bundle give the same stamp in every process. */
+function stampSource(root: string, files: Snapshot, vendor = ""): string {
+  const hash = createHash("sha256").update(vendor)
+  for (const [file, stamp] of [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    hash.update(`\0${relative(root, file)}\0${stamp.content ?? stamp.identity}`)
+  }
+  return hash.digest("hex").slice(0, 32)
 }
 
 function normalizeForCompare(path: string): string {
@@ -96,7 +110,7 @@ export async function scanWorkspaceTree(workspace: string, excludeDir?: string):
         if (entry.isDirectory()) await visit(file)
         else {
           const s = await lstat(file, { bigint: true })
-          files.set(file, { identity: `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`, mtime: s.mtimeMs, link: s.isSymbolicLink() })
+          files.set(file, { identity: `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`, mtime: s.mtimeMs, link: s.isSymbolicLink(), content: `${s.size}:${s.mtimeNs}` })
         }
       } catch (error) {
         // A save/rename overlapped the scan. Never follow a vanished entry.
@@ -131,6 +145,7 @@ export function observeWorkspace(
   options: ObserveWorkspaceOptions = {}
 ) {
   workspaceRevisions.set(vite, randomUUID())
+  sourceStamps.set(vite.config, stampSource(initial.root, initial.files, options.vendor))
   const watchImpl: NativeWatchFn = options.watch ?? ((target, opts, listener) => fsWatch(target, opts, listener))
   const recursiveWatch = options.recursiveWatch ?? (process.platform === "darwin" || process.platform === "win32")
   const scanTree = options.scan ?? scanWorkspaceTree
@@ -148,6 +163,7 @@ export function observeWorkspace(
   let queued: Promise<void> | undefined
   let debounceTimer: ReturnType<typeof setTimeout> | undefined
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+  let sourceTimer: ReturnType<typeof setTimeout> | undefined
   const nativeWatchers = new Map<string, FSWatcher>()
   let nativeDegraded = false
   let degradedReason: string | undefined
@@ -179,7 +195,16 @@ export function observeWorkspace(
   function releaseWatchersAndTimers() {
     clearDebounceTimer()
     clearFallbackTimer()
+    clearTimeout(sourceTimer)
     closeNativeWatchers()
+  }
+
+  function tellSource() {
+    clearTimeout(sourceTimer)
+    sourceTimer = setTimeout(() => {
+      if (!closed && !requiresWarm) vite.ws.send({ type: "custom", event: SOURCE_EVENT, data: { stamp: sourceStamps.get(vite.config) } })
+    }, SOURCE_TOLD_MS)
+    sourceTimer.unref?.()
   }
 
   function markDegraded(error: unknown, logRuntimeError: boolean) {
@@ -273,6 +298,7 @@ export function observeWorkspace(
     }
     if (previous.size !== current.files.size || current.root !== watchedRoot) requiresWarm = true
     previous = current.files
+    sourceStamps.set(vite.config, stampSource(current.root, current.files, options.vendor))
     if (requiresWarm) {
       releaseWatchersAndTimers()
       // Module resolution (not just transforms) and public-file/glob indexes
@@ -292,6 +318,7 @@ export function observeWorkspace(
         for (const file of changed) vite.watcher.emit("change", file)
         // A plain <script src> served by public middleware never entered the HMR graph.
         if (needsReload) vite.ws.send({ type: "full-reload" })
+        tellSource()
       }
     }
   }

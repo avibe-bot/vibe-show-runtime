@@ -26,6 +26,7 @@ import {
 import type { ShowRuntime, ShowRuntimeOptions, ShowSession, ShowSessionStatus } from "./types.js"
 import { createShadcnAlias } from "./aliases.js"
 import { showHmrTransitionPlugin } from "./hmr-transition-plugin.js"
+import { steadySocketPlugin } from "./steady-socket.js"
 import {
   SSR_MARKDOWN_ENVIRONMENT,
   ssrMarkdownEntryPlugin
@@ -876,6 +877,7 @@ export function createShowRuntime(
         ...(sharedDependencies.nodeModules === sharedDependencies.sharedNodeModules
           ? []
           : [sharedResolveFallbackPlugin(sharedDependencies.sharedNodeModules, providedSpecifiers)]),
+        steadySocketPlugin(),
         showHmrTransitionPlugin({ fallbackDelaySeconds: options.fallbackDelaySeconds }),
         // Tailwind v4 is a built-in runtime capability: `src/styles.css` opts in with
         // `@import "tailwindcss";` (see templates.ensureSessionTemplate), and the plugin
@@ -944,7 +946,7 @@ export function createShowRuntime(
       const excludedCache = await realpath(dirname(cacheDir))
       const baseline = await scanWorkspaceTree(session.workspace, excludedCache)
       session.vite = await createViteServer(viteConfig)
-      observers.set(session.vite, observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache))
+      observers.set(session.vite, observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache, { vendor: bundle.result.manifest.hash }))
       registerSsrModuleValidationInvalidator(
         session.vite,
         (changedPath) => {
