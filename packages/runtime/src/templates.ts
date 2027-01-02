@@ -109,6 +109,8 @@ function normalizeEntryImports(
   const prefix = remainder.slice(0, insertionOffset).replace(/[ \t\r\n]+$/, "")
   const rest = remainder.slice(insertionOffset).replace(/^[ \t\r\n]+/, "")
   const managedImports = `${TAILWIND_IMPORT}\n${themeImport(uiPackageName)}`
+  // Don't rewrite a valid prefix just to remove a blank line before the CSS.
+  if (removed.length === 2 && body.slice(insertionOffset).trimStart().startsWith(managedImports)) return contents
   return `${bom}${prefix}${prefix ? "\n" : ""}${managedImports}${rest ? `\n${rest}` : "\n"}`
 }
 

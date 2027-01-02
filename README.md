@@ -252,13 +252,16 @@ Each warm session observes its workspace without idle polling:
   workspace, workspace-root `data/` (reserved for `api/` handler persistence and not served
   directly over HTTP; nested `src/data/` and `public/data/` stay active), `node_modules`,
   `.git`, `dist`, `build`, `.vite-cache`, or `.show-vendor`.
-- **When a Show Page is open (connected HMR WebSocket client):** native notifications trigger
-  debounced updates, and a consumer-gated 1-second fallback scan keeps open pages fresh even on
-  filesystems that silently drop native events. Disconnecting the last HMR client stops the
-  fallback timer immediately.
-- **On every request or reopen:** request preflight reconciles the workspace snapshot before
-  reusing an active Vite session, so reopened pages and API/Markdown requests always reflect
-  edits, adds, deletes, and renames even if native events were unavailable while idle.
+- **When a Show Page is open:** native notifications trigger debounced updates. A fallback
+  check catches missed notifications only while HMR clients are connected. Its pause starts
+  at one second and grows with the cost of the check (up to 30 seconds). Disconnecting the
+  last client stops the timer immediately.
+- **On every request or reopen:** freshness checks still run before reusing Vite, without a
+  time-based grace period. Unchanged source does not need a new dependency scan. The runtime
+  does not walk the published `public/` archive on each check. It tracks static assets as
+  they are requested; each document handles changes only for resources it loaded. Linux
+  checks static assets on the consumer fallback. Explicit module imports remain source
+  inputs, and globs into `public/` opt that tree back into the source scan.
 - **Resource release:** structural rebuilds (`requiresWarm`), session suspension, idle pruning,
   and server shutdown close all native watchers, timers, and WebSocket listeners.
 
@@ -273,11 +276,10 @@ If native watching cannot attach (for example, OS watch-limit exhaustion), the r
 request preflight preserves freshness on reopen/requests, and open HMR clients use the
 consumer-gated fallback.
 
-Ordinary JS/TS edits invalidate transforms before Vite handles conditional GETs. Changes to tree
-membership, symlinks, package metadata, stylesheets, or other compiler/configuration inputs
-reload open pages and rebuild Vite on the next request. The same fallback covers preserved
-timestamps and custom Vite configs. Concurrent requests share one rebuild; a live refresh does
-not recreate deliberately deleted scaffold files.
+Ordinary JS/TS edits invalidate transforms before Vite handles conditional GETs. Shared
+compiler and resolver inputs (including source membership, symlinks, package metadata and CSS)
+can still require a full rebuild, as can preserved timestamps and custom Vite configs.
+Concurrent requests share one rebuild; a live refresh does not recreate deleted scaffold files.
 
 This guarantee covers page source, routes and assets, not changes to custom build tools.
 For example, Node can cache a helper imported by `postcss.config.mjs` beyond the lifetime

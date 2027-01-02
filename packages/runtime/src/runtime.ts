@@ -31,6 +31,8 @@ import {
   ssrMarkdownEntryPlugin
 } from "./ssr-markdown-entry-plugin.js"
 import { registerSsrModuleValidationInvalidator } from "./ssr-module-validation-cache.js"
+import { hotUpdateEnvironments, publicIndexPlugin } from "./public-assets.js"
+import { scopeStaticValidators } from "./static-validators.js"
 import { observeWorkspace, scanWorkspaceTree } from "./workspace-freshness.js"
 import { ensureSessionTemplate } from "./templates.js"
 import { createVendorExternalizePlugins, isProvidedVendorSpecifier } from "./vendor-externalize-plugin.js"
@@ -149,13 +151,68 @@ function escapeViteGlobPath(path: string): string {
   return path.replace(/([\\*?[\]{}()!+@])/g, "\\$1")
 }
 
-function workspaceFileBoundaryPlugin(boundary: WorkspaceFileBoundary): Plugin {
+function workspaceFileBoundaryPlugin(
+  boundary: WorkspaceFileBoundary,
+  observer: () => ReturnType<typeof observeWorkspace> | undefined
+): Plugin {
+  async function publicInput(file: string, fromLoad = false) {
+    for (const base of boundary.workspaceRoots) {
+      const path = relative(join(base, "public"), file)
+      if (path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) {
+        await observer()?.assets.input(path, fromLoad ? "load" : "css")
+        return
+      }
+    }
+  }
+
   return {
     name: "avibe-show-workspace-file-boundary",
     enforce: "pre",
     apply: "serve",
+    async transform(code, id) {
+      const file = ssrModuleFilePath(id)
+      if (!file || relativeWithin(boundary.workspaceRoots, file) === undefined) return null
+      if (isCSSRequest(id)) {
+        // CSS imports are inlined without passing through load(). Tailwind
+        // also reports its entire content scan via addWatchFile, so don't
+        // treat all of those candidates as imported stylesheet dependencies.
+        const references = /(?:@import\s+(?:url\(\s*)?|url\(\s*)(?:"([^"]+)"|'([^']+)'|([^"'()\s;]+))/gi
+        for (const match of code.matchAll(references)) {
+          const ref = (match[1] ?? match[2] ?? match[3]).replace(/[?#].*$/, "")
+          if (!ref || ref.startsWith("//") || /^[a-z]+:/i.test(ref)) continue
+          if (ref.startsWith("/")) await observer()?.assets.input(ref, "resolve")
+          await publicInput(resolve(ref.startsWith("/") ? boundary.workspace : dirname(file), ref.replace(/^\//, "")))
+        }
+      } else if (code.includes("import.meta.glob")) {
+        const patterns = importGlobSpecifiers(code)
+        if (!patterns.length || patterns.some((pattern) => {
+          // Compare the directory before the first glob operator. A pattern
+          // rooted at the workspace can include public/ without naming it.
+          const prefix = pattern.split(/[*?{[(]/, 1)[0]
+          const directory = prefix.slice(0, prefix.lastIndexOf("/") + 1)
+          const root = resolve(pattern.startsWith("/") ? boundary.workspace : dirname(file), directory.replace(/^\//, ""))
+          return boundary.workspaceRoots.some((base) => {
+            const published = join(base, "public")
+            return relativeWithin([root], published) !== undefined || relativeWithin([published], root) !== undefined
+          })
+        })) await observer()?.watchPublicGlob()
+      }
+      return null
+    },
+    async resolveId(id, importer) {
+      // Vite substitutes <root>/index.html for a direct HTTP request. Only
+      // real imports (including inline HTML proxies) are compiler inputs.
+      if (importer && id.startsWith("/") && !id.startsWith("/@") &&
+          !boundary.workspaceRoots.some(root => sameFilesystemPath(importer, join(root, "index.html"))) &&
+          relativeWithin(boundary.workspaceRoots, id) === undefined) {
+        await observer()?.assets.input(id.replace(/[?#].*$/, ""), "resolve")
+      }
+      return null
+    },
     async load(id) {
       if (id.startsWith("\0")) return null
+      const file = ssrModuleFilePath(id)
+      if (file) await publicInput(file, true)
       if (this.environment.name === "client") {
         if (await isDeniedClientDataModuleTarget(id, boundary)) {
           throw new Error("Show Page workspace data/ is not served to browsers")
@@ -176,8 +233,16 @@ function workspaceFileBoundaryPlugin(boundary: WorkspaceFileBoundary): Plugin {
       // request boundary in front of every Vite serving path so public assets and
       // transformed/root files follow the same policy.
       server.middlewares.use((request, response, next) => {
-        void isDeniedWorkspaceRequest(request.url, boundary).then((denied) => {
+        void isDeniedWorkspaceRequest(request.url, boundary).then(async (denied) => {
           if (!denied) {
+            // Boundary validation above deliberately decodes nested escapes.
+            // Vite serves the once-decoded name, including literal escapes.
+            const pathname = decodeRequestPath(request.url, 1)
+            const current = observer()
+            if (current) {
+              const asset = pathname && !pathname.startsWith("/@") ? await current.assets.request(pathname) : undefined
+              scopeStaticValidators(request, response, asset ?? current.revision)
+            }
             next()
             return
           }
@@ -463,7 +528,7 @@ function relativeWithin(roots: string[], target: string): string | undefined {
   return undefined
 }
 
-function decodeRequestPath(rawUrl: string | undefined): string | undefined {
+function decodeRequestPath(rawUrl: string | undefined, passes = 3): string | undefined {
   if (!rawUrl) return "/"
   let pathname: string
   try {
@@ -473,7 +538,7 @@ function decodeRequestPath(rawUrl: string | undefined): string | undefined {
     pathname = new URL(normalizedUrl, "http://show-runtime.local").pathname
     // Decode more than once so nested encodings cannot turn into traversal or a
     // dot segment in a later middleware layer.
-    for (let pass = 0; pass < 3; pass += 1) {
+    for (let pass = 0; pass < passes; pass += 1) {
       const decoded = decodeURIComponent(pathname)
       if (decoded === pathname) break
       pathname = decoded
@@ -570,6 +635,7 @@ export function createShowRuntime(
 
   const retryLiveRefresh = new WeakSet<ShowSession>()
   const observers = new WeakMap<ViteDevServer, ReturnType<typeof observeWorkspace>>()
+  const checkedDependencies = new WeakMap<ViteDevServer, string>()
 
   async function ensureSession(sessionId: string, basePath?: string): Promise<ShowSessionStatus> {
     const started = performance.now()
@@ -621,11 +687,15 @@ export function createShowRuntime(
       return false
     }
 
-    if (!await observers.get(vite)?.check()) return false
-    const dependencySignature = await sourceDependencySignature(
-      session.workspace,
-      options.uiPackageName ?? "@avibe/show-ui"
-    )
+    const observer = observers.get(vite)
+    if (!observer || !await observer.check()) return false
+    // The observer already checked all graph inputs. Don't re-read and parse
+    // every reachable source twice for every module in an unchanged graph.
+    const revision = observer.revision
+    const dependencySignature = checkedDependencies.get(vite) === revision
+      ? session.dependencySignature
+      : await sourceDependencySignature(session.workspace, options.uiPackageName ?? "@avibe/show-ui")
+    if (dependencySignature === session.dependencySignature) checkedDependencies.set(vite, revision)
     return session.state === "active" &&
       session.vite === vite &&
       !session.closing &&
@@ -842,6 +912,7 @@ export function createShowRuntime(
       sharedDependencies.sharedNodeModules,
       fileBoundary
     )
+    let observer: ReturnType<typeof observeWorkspace> | undefined
     const viteConfig = {
       // The outer runtime owns the Show Page SPA fallback. Vite's default `spa`
       // middleware also rewrites missing assets and reserved paths to index.html,
@@ -854,6 +925,7 @@ export function createShowRuntime(
       cacheDir,
       server: {
         watch: null,
+        hotUpdateEnvironments,
         middlewareMode: options.server ? { server: options.server } : true,
         hmr: {
           server: options.server,
@@ -866,7 +938,8 @@ export function createShowRuntime(
         }
       },
       plugins: [
-        workspaceFileBoundaryPlugin(fileBoundary),
+        publicIndexPlugin,
+        workspaceFileBoundaryPlugin(fileBoundary, () => observer),
         ssrMarkdownEntryPlugin(),
         vendorImportMapPlugin(bundle),
         ...createVendorExternalizePlugins(providedSpecifiers),
@@ -944,7 +1017,8 @@ export function createShowRuntime(
       const excludedCache = await realpath(dirname(cacheDir))
       const baseline = await scanWorkspaceTree(session.workspace, excludedCache)
       session.vite = await createViteServer(viteConfig)
-      observers.set(session.vite, observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache))
+      observer = observeWorkspace(session.workspace, session.id, session.vite, baseline, excludedCache)
+      observers.set(session.vite, observer)
       registerSsrModuleValidationInvalidator(
         session.vite,
         (changedPath) => {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import type { FSWatcher, WatchListener, WatchOptionsWithStringEncoding } from "node:fs"
 import { access, chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises"
@@ -40,6 +41,8 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   await writeFile(join(src, "theme.css"), ".before { color: red }")
   await mkdir(join(root, "public"))
   await writeFile(join(root, "public/asset.txt"), "unchanged")
+  await writeFile(join(root, "public/report%20final.txt"), "percent")
+  await writeFile(join(root, "public/report.html"), "<p>other</p>")
   await writeFile(join(root, "public/widget.js"), "window.widget = 1")
   // A root symlink must still be scanned, but never descend into nested links.
   const workspaceRoot = join(temp, "linked")
@@ -66,7 +69,7 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   expect(await (await get("src/sheet.css", { accept: "text/css", "if-none-match": style.headers.get("etag")! })).text()).toContain(".edited")
   expect(await (await get("asset.txt?discount=50%")).text()).toBe("unchanged")
 
-  const messages: Array<{ type: string; updates?: Array<{ path: string }> }> = []
+  const messages: Array<{ type: string; event?: string; data?: { ids: string[] }; updates?: Array<{ path: string }> }> = []
   // Node 20's WebSocket is behind a flag; all three Node 22 CI jobs exercise it.
   async function connect() {
     if (typeof WebSocket === "undefined") return
@@ -80,9 +83,37 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
     await expect.poll(() => messages.some((m) => m.type === "connected")).toBe(true)
   }
   await connect()
-  await (await get("widget.js")).text()
+  const generation = server.runtime.getSession("test")!.vite!
+  expect(await (await get("report.html")).text()).toContain("<p>other</p>")
+  expect(await (await get("widget.js")).text()).toContain("widget = 1")
+  await mkdir(join(root, "public/other"))
+  const foreign = join(root, "public/other/new.js")
+  await writeFile(foreign, "window.other = 1")
+  // Even if Vite already indexed public/, a newly published URL works on
+  // its first request. It must not evict the reader's HMR connection.
+  expect(await (await get("other/new.js")).text()).toBe("window.other = 1")
+  expect(server.runtime.getSession("test")!.vite).toBe(generation)
   await writeFile(join(root, "public/widget.js"), "window.widget = 2")
-  if (ws) await expect.poll(() => messages.some((m) => m.type === "full-reload"), { timeout: 8_000 }).toBe(true)
+  if (ws) await expect.poll(() => messages.find((m) => m.event === "avibe:public-change")?.data?.ids, { timeout: 8_000 }).toEqual([createHash("sha256").update("/widget.js").digest("hex")])
+  expect(messages.some((m) => m.type === "full-reload")).toBe(false)
+  expect(await (await get("widget.js")).text()).toContain("widget = 2")
+  expect(server.runtime.getSession("test")!.vite).toBe(generation)
+  // Vite uses index.html as the synthetic importer for a plain miss. None
+  // of these URLs should enter the compiler set checked on *every* request.
+  for (let i = 0; i < 24; i++) expect((await get(`other/miss-${i}.js`)).status).toBe(404)
+  const missing = join(root, "public/other/miss-0.js")
+  for (const contents of ["v1", null, "v2"]) {
+    messages.length = 0
+    if (contents) await writeFile(missing, contents)
+    else await rm(missing)
+    if (ws) await expect.poll(() => messages.some((m) => m.data?.ids?.includes(
+      createHash("sha256").update("/other/miss-0.js").digest("hex")
+    )), { timeout: 8_000 }).toBe(true)
+    expect(messages.some((m) => m.type === "full-reload")).toBe(false)
+    expect(server.runtime.getSession("test")!.vite).toBe(generation)
+  }
+  expect(await (await get("other/miss-0.js")).text()).toBe("v2")
+  expect(server.runtime.getSession("test")!.vite).toBe(generation)
   messages.length = 0
   // Same size, older mtime, atomic rename: Chokidar polling misses this save.
   await writeFile(join(temp, "replacement"), pageSource("final!"))
@@ -108,6 +139,11 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   await writeFile(asset, "modified!")
   await utimes(asset, 1000, 1000)
   expect(await (await get("asset.txt", { "if-none-match": before.headers.get("etag")! })).text()).toBe("modified!")
+  const literal = await get("report%2520final.txt")
+  expect(await literal.text()).toBe("percent")
+  const literalPath = join(root, "public/report%20final.txt")
+  await writeFile(literalPath, "changed")
+  expect(await (await get("report%2520final.txt", { "if-none-match": literal.headers.get("etag")! })).text()).toBe("changed")
   // One live refresh; racing ensure calls must not re-scaffold the deleted file.
   const config = join(src, "show-runtime-config.ts")
   await rm(config)
@@ -158,6 +194,84 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
     expect(await (await get("src/alias.tsx")).text()).toContain("function App()")
   }
 }, 90_000)
+
+it("treats explicitly imported public files and glob membership as compiler inputs", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-asset-import-")))
+  const root = join(temp, "workspaces/test")
+  await mkdir(join(root, "public"), { recursive: true })
+  await mkdir(join(root, "src"))
+  await writeFile(join(root, "src/App.tsx"), "export default () => null")
+  await writeFile(join(root, "src/icon.ts"), 'import icon from "/fresh.png"; export default icon')
+  await writeFile(join(root, "src/templates.ts"), 'export const pages = import.meta.glob("../**/new*.html", { eager: true, query: "?raw" })')
+  await writeFile(join(root, "src/theme.css"), '@import url("../public/site theme.css");')
+  await writeFile(join(root, "public/site theme.css"), '.before { color: red }')
+  await writeFile(join(root, "src/image.css"), '.tile { background: url("/image.png"); }')
+  const input = join(root, "public/input.json")
+  await writeFile(input, '{"value":"before"}')
+  server = await startShowRuntimeServer({ workspaceRoot: join(temp, "workspaces"), dependencyRoot, cacheRoot: join(temp, "cache") })
+  const get = async (path: string, etag?: string) => fetch(`${server!.url}/sessions/test/app/${path}`, {
+    headers: { ...server!.transportHeaders(), ...(etag ? { "if-none-match": etag } : {}) }
+  })
+  const before = await get("public/input.json?raw")
+  expect(await before.text()).toContain("before")
+  await writeFile(input, '{"value":"second"}')
+  expect(await (await get("public/input.json?raw", before.headers.get("etag")!)).text()).toContain("second")
+  await writeFile(join(root, "public/fresh.png"), "new")
+  const icon = await get("src/icon.ts")
+  expect(icon.status).toBe(200)
+  expect(await icon.text()).toContain("fresh.png")
+  const theme = await get("src/theme.css?direct")
+  expect(await theme.text()).toContain(".before")
+  await writeFile(join(root, "public/site theme.css"), '.after { color: blue }')
+  expect(await (await get("src/theme.css?direct", theme.headers.get("etag")!)).text()).toContain(".after")
+  await (await get("src/image.css?direct")).text()
+  await writeFile(join(root, "public/image.png"), "image")
+  expect(await (await get("src/image.css?direct")).text()).toContain("/show/test/image.png")
+  expect(await (await get("src/templates.ts")).text()).not.toContain("new.html")
+  await writeFile(join(root, "public/new.html"), "hello")
+  expect(await (await get("src/templates.ts")).text()).toContain("new.html")
+}, 60_000)
+
+it("keeps plain scripts live outside Vite's client graph", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-plain-")))
+  const script = join(temp, "widget.js")
+  await writeFile(script, "window.widget = 1")
+  await utimes(script, 1000, 1000)
+  const fake = createFakeVite()
+  const observer = observeWorkspace(temp, "plain", fake.vite, await scanWorkspaceTree(temp), undefined, {
+    watch: createFakeWatchRegistry().watch
+  })
+  try {
+    await writeFile(script, "window.widget = 2")
+    expect(await observer.check()).toBe(true)
+    expect(fake.sent).toContainEqual({ type: "full-reload" })
+  } finally {
+    observer.close()
+  }
+})
+
+it("never walks the published archive or reacts to an unused publication", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-public-")))
+  const archive = join(temp, "public", "other")
+  await mkdir(archive, { recursive: true })
+  await writeFile(join(archive, "bundle.js"), "one")
+  const tree = await scanWorkspaceTree(temp)
+  expect([...tree.dirs]).toEqual([temp])
+  expect(tree.files.size).toBe(0)
+  const fake = createFakeVite()
+  const registry = createFakeWatchRegistry()
+  const observer = observeWorkspace(temp, "archive", fake.vite, tree, undefined, { watch: registry.watch, recursiveWatch: true })
+  try {
+    await writeFile(join(archive, "two.html"), "two")
+    await rm(join(archive, "bundle.js"))
+    registry.watchers[0]!.emitFsEvent("rename", "public/other/two.html")
+    expect(await observer.check()).toBe(true)
+    expect(fake.sent).toEqual([])
+    expect(fake.invalidated.count).toBe(0)
+  } finally {
+    observer.close()
+  }
+})
 
 it("does not scan dependencies, caches, generated output, or external directory links", async () => {
   temp = await realpath(await mkdtemp(join(tmpdir(), "show-watch-scope-")))
@@ -377,9 +491,9 @@ it("manages per-directory watchers cleanly on non-recursive platforms and closes
     srcWatcher.emitFsEvent("rename", "components")
     await expect.poll(() => registry.watchers.find((w) => w.dir === emptyDir)?.closed, { timeout: 1_000 }).toBe(true)
 
-    // Structural change (adding a file) sets requiresWarm, releases all watchers, and reloads reconnecting clients.
-    await writeFile(join(src, "NewPage.tsx"), "export default 2")
-    srcWatcher.emitFsEvent("rename", "NewPage.tsx")
+    // New resolver metadata still releases all watchers and reloads reconnecting clients.
+    await writeFile(join(src, "package.json"), "{}")
+    srcWatcher.emitFsEvent("rename", "package.json")
     await expect.poll(() => registry.watchers.every((w) => w.closed), { timeout: 1_000 }).toBe(true)
     expect(fake.sent).toContainEqual({ type: "full-reload" })
     expect(await observer.check()).toBe(false)

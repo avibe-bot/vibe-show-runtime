@@ -26,6 +26,13 @@ async function workspaceWithStyles(styles: string): Promise<string> {
 }
 
 describe("theme import ordering", () => {
+  it("leaves the author's blank lines after valid imports alone on cold start", async () => {
+    const styles = '@import "tailwindcss";\n@import "@avibe/show-ui/theme.css";\n\nbody {}\n'
+    const workspace = await workspaceWithStyles(styles)
+    await ensureSessionTemplate(workspace)
+    expect(await readFile(join(workspace, "src", "styles.css"), "utf8")).toBe(styles)
+  })
+
   it.each([
     ["both imports", `@import "./brand.css";\n@import "@avibe/show-ui/theme.css";\n@import "tailwindcss";\n`],
     ["only Tailwind", `@import "./brand.css";\n@import "tailwindcss";\n`],
