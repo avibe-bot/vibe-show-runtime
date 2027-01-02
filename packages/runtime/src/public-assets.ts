@@ -26,7 +26,7 @@ function inside(root: string, path: string) {
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 
-export function observePublicAssets(vite: ViteDevServer, workspace: string) {
+export function observePublicAssets(vite: ViteDevServer, workspace: string, watchPublicGlob: () => Promise<void>) {
   const root = join(workspace, "public")
   const served = new Map<string, string | undefined>()
   // A public asset explicitly loaded as code (including API or ?raw) is a
@@ -75,17 +75,27 @@ export function observePublicAssets(vite: ViteDevServer, workspace: string) {
     return stamp
   }
 
-  async function input(pathname: string, resolveOnly = false) {
+  async function input(pathname: string, origin: "resolve" | "load" | "css") {
     const path = join(root, pathname)
     if (indexing.getStore() || !inside(root, path) || inputs.has(path)) return
     const stamp = await identity(path)
-    if (resolveOnly && stamp === undefined) {
+    // A load without a file can be a plain URL miss. Only an authored
+    // reference can introduce a not-yet-published compiler input.
+    if (origin === "load" && stamp === undefined) return
+    if (origin === "resolve" && stamp === undefined) {
       // Keep an unresolved public import live, but don't turn every existing
       // source module into a second stat of a hypothetical public shadow.
       const name = relative(root, path)
       if (/^data(?:[\\/]|$)/i.test(name) || await lstat(join(workspace, name)).catch(() => undefined)) return
     }
     if (inputs.has(path)) return
+    // A compiler reading this much of the archive needs the same membership
+    // checks as a broad glob. Don't drop a dependency of a cached transform.
+    if (inputs.size >= 1024) {
+      await watchPublicGlob()
+      if (stamp) await register(path, true)
+      return
+    }
     inputs.set(path, stamp)
     if (stamp) await register(path, true)
   }

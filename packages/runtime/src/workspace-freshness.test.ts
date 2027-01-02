@@ -98,19 +98,22 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   expect(messages.some((m) => m.type === "full-reload")).toBe(false)
   expect(await (await get("widget.js")).text()).toContain("widget = 2")
   expect(server.runtime.getSession("test")!.vite).toBe(generation)
-  const missing = join(root, "public/other/later.png")
-  expect((await get("other/later.png")).status).toBe(404)
+  // Vite uses index.html as the synthetic importer for a plain miss. None
+  // of these URLs should enter the compiler set checked on *every* request.
+  for (let i = 0; i < 24; i++) expect((await get(`other/miss-${i}.js`)).status).toBe(404)
+  const missing = join(root, "public/other/miss-0.js")
   for (const contents of ["v1", null, "v2"]) {
     messages.length = 0
     if (contents) await writeFile(missing, contents)
     else await rm(missing)
     if (ws) await expect.poll(() => messages.some((m) => m.data?.ids?.includes(
-      createHash("sha256").update("/other/later.png").digest("hex")
+      createHash("sha256").update("/other/miss-0.js").digest("hex")
     )), { timeout: 8_000 }).toBe(true)
     expect(messages.some((m) => m.type === "full-reload")).toBe(false)
     expect(server.runtime.getSession("test")!.vite).toBe(generation)
   }
-  expect(await (await get("other/later.png")).text()).toBe("v2")
+  expect(await (await get("other/miss-0.js")).text()).toBe("v2")
+  expect(server.runtime.getSession("test")!.vite).toBe(generation)
   messages.length = 0
   // Same size, older mtime, atomic rename: Chokidar polling misses this save.
   await writeFile(join(temp, "replacement"), pageSource("final!"))
@@ -200,8 +203,8 @@ it("treats explicitly imported public files and glob membership as compiler inpu
   await writeFile(join(root, "src/App.tsx"), "export default () => null")
   await writeFile(join(root, "src/icon.ts"), 'import icon from "/fresh.png"; export default icon')
   await writeFile(join(root, "src/templates.ts"), 'export const pages = import.meta.glob("../**/new*.html", { eager: true, query: "?raw" })')
-  await writeFile(join(root, "src/theme.css"), '@import "../public/theme.css";')
-  await writeFile(join(root, "public/theme.css"), '.before { color: red }')
+  await writeFile(join(root, "src/theme.css"), '@import url("../public/site theme.css");')
+  await writeFile(join(root, "public/site theme.css"), '.before { color: red }')
   await writeFile(join(root, "src/image.css"), '.tile { background: url("/image.png"); }')
   const input = join(root, "public/input.json")
   await writeFile(input, '{"value":"before"}')
@@ -219,11 +222,11 @@ it("treats explicitly imported public files and glob membership as compiler inpu
   expect(await icon.text()).toContain("fresh.png")
   const theme = await get("src/theme.css?direct")
   expect(await theme.text()).toContain(".before")
-  await writeFile(join(root, "public/theme.css"), '.after { color: blue }')
+  await writeFile(join(root, "public/site theme.css"), '.after { color: blue }')
   expect(await (await get("src/theme.css?direct", theme.headers.get("etag")!)).text()).toContain(".after")
   await (await get("src/image.css?direct")).text()
   await writeFile(join(root, "public/image.png"), "image")
-  expect(await (await get("src/image.css?direct")).text()).toContain("/sessions/test/app/image.png")
+  expect(await (await get("src/image.css?direct")).text()).toContain("/show/test/image.png")
   expect(await (await get("src/templates.ts")).text()).not.toContain("new.html")
   await writeFile(join(root, "public/new.html"), "hello")
   expect(await (await get("src/templates.ts")).text()).toContain("new.html")

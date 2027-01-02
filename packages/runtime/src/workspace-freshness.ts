@@ -144,7 +144,7 @@ export function observeWorkspace(
 
   const watchedRoot = initial.root
   const dataDir = join(watchedRoot, "data")
-  const assets = observePublicAssets(vite, watchedRoot)
+  const assets = observePublicAssets(vite, watchedRoot, watchPublicGlob)
   let previous = initial.files
   // Explicit public globs turn the directory itself into a source input. Only
   // those workspaces need the original tree-membership check for public/.

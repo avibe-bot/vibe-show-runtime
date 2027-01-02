@@ -155,11 +155,11 @@ function workspaceFileBoundaryPlugin(
   boundary: WorkspaceFileBoundary,
   observer: () => ReturnType<typeof observeWorkspace> | undefined
 ): Plugin {
-  async function publicInput(file: string) {
+  async function publicInput(file: string, fromLoad = false) {
     for (const base of boundary.workspaceRoots) {
       const path = relative(join(base, "public"), file)
       if (path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) {
-        await observer()?.assets.input(path)
+        await observer()?.assets.input(path, fromLoad ? "load" : "css")
         return
       }
     }
@@ -176,10 +176,11 @@ function workspaceFileBoundaryPlugin(
         // CSS imports are inlined without passing through load(). Tailwind
         // also reports its entire content scan via addWatchFile, so don't
         // treat all of those candidates as imported stylesheet dependencies.
-        for (const match of code.matchAll(/(?:@import\s+|url\(\s*)["']?([^"'()\s;]+)/gi)) {
-          const ref = match[1].replace(/[?#].*$/, "")
+        const references = /(?:@import\s+(?:url\(\s*)?|url\(\s*)(?:"([^"]+)"|'([^']+)'|([^"'()\s;]+))/gi
+        for (const match of code.matchAll(references)) {
+          const ref = (match[1] ?? match[2] ?? match[3]).replace(/[?#].*$/, "")
           if (!ref || ref.startsWith("//") || /^[a-z]+:/i.test(ref)) continue
-          if (ref.startsWith("/")) await observer()?.assets.input(ref, true)
+          if (ref.startsWith("/")) await observer()?.assets.input(ref, "resolve")
           await publicInput(resolve(ref.startsWith("/") ? boundary.workspace : dirname(file), ref.replace(/^\//, "")))
         }
       } else if (code.includes("import.meta.glob")) {
@@ -199,16 +200,19 @@ function workspaceFileBoundaryPlugin(
       return null
     },
     async resolveId(id, importer) {
+      // Vite substitutes <root>/index.html for a direct HTTP request. Only
+      // real imports (including inline HTML proxies) are compiler inputs.
       if (importer && id.startsWith("/") && !id.startsWith("/@") &&
+          !boundary.workspaceRoots.some(root => sameFilesystemPath(importer, join(root, "index.html"))) &&
           relativeWithin(boundary.workspaceRoots, id) === undefined) {
-        await observer()?.assets.input(id.replace(/[?#].*$/, ""), true)
+        await observer()?.assets.input(id.replace(/[?#].*$/, ""), "resolve")
       }
       return null
     },
     async load(id) {
       if (id.startsWith("\0")) return null
       const file = ssrModuleFilePath(id)
-      if (file) await publicInput(file)
+      if (file) await publicInput(file, true)
       if (this.environment.name === "client") {
         if (await isDeniedClientDataModuleTarget(id, boundary)) {
           throw new Error("Show Page workspace data/ is not served to browsers")
