@@ -199,18 +199,20 @@ if (hot && typeof window !== "undefined" && !window.__avibeShowPublicChangeInsta
   hot.on("avibe:public-change", (data) => {
     if (reloading || !Array.isArray(data?.ids) || data.ids.length === 0) return;
     const subtle = typeof crypto !== "undefined" ? crypto.subtle : undefined;
-    if (!subtle || !encoder) return;
     const targetIds = new Set();
     const receivedAt = now();
     for (const raw of data.ids) {
       if (typeof raw !== "string" || !raw) continue;
       const id = raw.toLowerCase();
       targetIds.add(id);
-      changedAt.delete(id);
-      changedAt.set(id, receivedAt);
-      if (changedAt.size > 256) changedAt.delete(changedAt.keys().next().value);
+      if (subtle && encoder) {
+        changedAt.delete(id);
+        changedAt.set(id, receivedAt);
+        if (changedAt.size > 256) changedAt.delete(changedAt.keys().next().value);
+      }
     }
     if (targetIds.size === 0) return;
+    if (!subtle || !encoder) { reloadOnce(); return; }
     if (receivedAt > maxChangedAt) maxChangedAt = receivedAt;
     scanPerf("resource");
     void Promise.all([...used].map(sha256)).then((ids) => {

@@ -254,12 +254,16 @@ describe("showHmrTransitionPlugin avibe:public-change", () => {
 
     const noSubtle = createClientHarness({
       base: "/show/demo/",
-      href: "http://localhost:3000/show/demo/",
-      bufferedResources: ["http://localhost:3000/show/demo/logo.png"],
+      href: "http://example.test/show/demo/",
+      bufferedResources: ["http://example.test/show/demo/other.png"],
       withSubtleCrypto: false
     })
-    await noSubtle.emit("avibe:public-change", { ids: [hashPath("/logo.png")] })
+    await noSubtle.emit("avibe:public-change", { ids: [] })
+    await noSubtle.emit("avibe:public-change", { ids: [""] })
     expect(noSubtle.reloads).toBe(0)
+    await noSubtle.emit("avibe:public-change", { ids: [hashPath("/logo.png")] })
+    await noSubtle.emit("avibe:public-change", { ids: [hashPath("/other.png")] })
+    expect(noSubtle.reloads).toBe(1)
   })
 
   it("reloads once when an in-flight resource finishes after an event, without reloading fresh post-event fetches", async () => {
