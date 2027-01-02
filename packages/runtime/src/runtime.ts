@@ -31,7 +31,9 @@ import {
   ssrMarkdownEntryPlugin
 } from "./ssr-markdown-entry-plugin.js"
 import { registerSsrModuleValidationInvalidator } from "./ssr-module-validation-cache.js"
-import { observeWorkspace, scanWorkspaceTree, workspaceRevisions } from "./workspace-freshness.js"
+import { hotUpdateEnvironments, publicIndexPlugin } from "./public-assets.js"
+import { scopeStaticValidators } from "./static-validators.js"
+import { observeWorkspace, scanWorkspaceTree } from "./workspace-freshness.js"
 import { ensureSessionTemplate } from "./templates.js"
 import { createVendorExternalizePlugins, isProvidedVendorSpecifier } from "./vendor-externalize-plugin.js"
 import {
@@ -151,14 +153,36 @@ function escapeViteGlobPath(path: string): string {
 
 function workspaceFileBoundaryPlugin(
   boundary: WorkspaceFileBoundary,
-  trackPublic: (pathname: string) => Promise<void> | undefined
+  observer: () => ReturnType<typeof observeWorkspace> | undefined
 ): Plugin {
   return {
     name: "avibe-show-workspace-file-boundary",
     enforce: "pre",
     apply: "serve",
+    async transform(code, id) {
+      if (code.includes("import.meta.glob") && /(?:^|[/'"`])public\//.test(code) &&
+          relativeWithin(boundary.workspaceRoots, id) !== undefined) await observer()?.watchPublicGlob()
+      return null
+    },
+    async resolveId(id, importer) {
+      if (importer && id.startsWith("/") && !id.startsWith("/@") &&
+          relativeWithin(boundary.workspaceRoots, id) === undefined) {
+        await observer()?.assets.input(id.replace(/[?#].*$/, ""), true)
+      }
+      return null
+    },
     async load(id) {
       if (id.startsWith("\0")) return null
+      const file = ssrModuleFilePath(id)
+      if (file) {
+        for (const base of boundary.workspaceRoots) {
+          const path = relative(join(base, "public"), file)
+          if (path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) {
+            await observer()?.assets.input(path)
+            break
+          }
+        }
+      }
       if (this.environment.name === "client") {
         if (await isDeniedClientDataModuleTarget(id, boundary)) {
           throw new Error("Show Page workspace data/ is not served to browsers")
@@ -182,7 +206,11 @@ function workspaceFileBoundaryPlugin(
         void isDeniedWorkspaceRequest(request.url, boundary).then(async (denied) => {
           if (!denied) {
             const pathname = decodeRequestPath(request.url)
-            if (pathname && !pathname.startsWith("/@")) await trackPublic(pathname)
+            const current = observer()
+            if (current) {
+              const asset = pathname && !pathname.startsWith("/@") ? await current.assets.request(pathname) : undefined
+              scopeStaticValidators(request, response, asset ?? current.revision)
+            }
             next()
             return
           }
@@ -627,10 +655,11 @@ export function createShowRuntime(
       return false
     }
 
-    if (!await observers.get(vite)?.check()) return false
+    const observer = observers.get(vite)
+    if (!observer || !await observer.check()) return false
     // The observer already checked all graph inputs. Don't re-read and parse
     // every reachable source twice for every module in an unchanged graph.
-    const revision = workspaceRevisions.get(vite)!
+    const revision = observer.revision
     const dependencySignature = checkedDependencies.get(vite) === revision
       ? session.dependencySignature
       : await sourceDependencySignature(session.workspace, options.uiPackageName ?? "@avibe/show-ui")
@@ -864,6 +893,7 @@ export function createShowRuntime(
       cacheDir,
       server: {
         watch: null,
+        hotUpdateEnvironments,
         middlewareMode: options.server ? { server: options.server } : true,
         hmr: {
           server: options.server,
@@ -876,7 +906,8 @@ export function createShowRuntime(
         }
       },
       plugins: [
-        workspaceFileBoundaryPlugin(fileBoundary, (path) => observer?.trackPublic(path)),
+        publicIndexPlugin,
+        workspaceFileBoundaryPlugin(fileBoundary, () => observer),
         ssrMarkdownEntryPlugin(),
         vendorImportMapPlugin(bundle),
         ...createVendorExternalizePlugins(providedSpecifiers),

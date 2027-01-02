@@ -3,8 +3,8 @@ import { watch as fsWatch, type FSWatcher, type WatchListener, type WatchOptions
 import { lstat, readdir, realpath } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ViteDevServer } from "vite"
+import { observePublicAssets } from "./public-assets.js"
 
-export const workspaceRevisions = new WeakMap<ViteDevServer, string>()
 const CONSUMER_FALLBACK_POLL_MS = 1_000
 const NATIVE_DEBOUNCE_MS = 25
 const excluded = new Set(["node_modules", ".git", "dist", "build", ".vite-cache", ".show-vendor"])
@@ -71,7 +71,7 @@ function isExcludedNativeEvent(
 // Metadata only. Follow the workspace root (it can itself be a symlink),
 // never directory entries that point elsewhere. A symlink's own identity is
 // part of the snapshot; authorized targets in the workspace are scanned once.
-export async function scanWorkspaceTree(workspace: string, excludeDir?: string): Promise<WorkspaceTree> {
+export async function scanWorkspaceTree(workspace: string, excludeDir?: string, includePublic = false): Promise<WorkspaceTree> {
   const root = await realpath(workspace)
   const dataDir = join(root, "data")
   // Vite serves public files from disk. Observe the ones actually used, not
@@ -92,7 +92,7 @@ export async function scanWorkspaceTree(workspace: string, excludeDir?: string):
       const file = join(dir, entry.name)
       if (
         excluded.has(entry.name) ||
-        (entry.isDirectory() && (isSamePath(file, dataDir) || isSamePath(file, publicDir))) ||
+        (entry.isDirectory() && (isSamePath(file, dataDir) || (!includePublic && isSamePath(file, publicDir)))) ||
         (canonicalExclude && isWithinDir(file, canonicalExclude))
       ) continue
       try {
@@ -115,61 +115,6 @@ export async function workspaceSnapshot(workspace: string, excludeDir?: string):
   return (await scanWorkspaceTree(workspace, excludeDir)).files
 }
 
-// public/ is not a source tree. Keep metadata only for URLs that passed the
-// request boundary. Re-resolve on every check: never follow a replaced parent
-// out of public/ (in particular, into the workspace's private data/).
-function observePublicAssets(vite: ViteDevServer, workspace: string) {
-  const root = join(workspace, "public")
-  const files = new Map<string, string>()
-
-  async function identity(path: string) {
-    try {
-      const target = await realpath(path)
-      if (!isStrictlyWithinDir(target, root)) return
-      const s = await lstat(target, { bigint: true })
-      if (s.isFile()) return `${target}:${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
-    } catch (error) {
-      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
-    }
-  }
-
-  async function track(pathname: string) {
-    const path = join(root, pathname)
-    if (!isStrictlyWithinDir(path, root) || files.has(path)) return
-    const stamp = await identity(path)
-    if (!stamp || files.has(path)) return
-    files.set(path, stamp)
-    // Vite caches public directory membership at startup, even with watch:null.
-    // Register a first use before its middleware runs, including a file that
-    // was published after startup with no native event.
-    vite.watcher.emit("add", join(vite.config.publicDir, pathname))
-    await new Promise<void>((resolve) => setImmediate(resolve))
-  }
-
-  async function changes() {
-    const changed = new Map<string, string | undefined>()
-    for (const [path, stamp] of files) {
-      const current = await identity(path)
-      if (current !== stamp) changed.set(path, current)
-    }
-    return changed
-  }
-
-  function publish(changed: Awaited<ReturnType<typeof changes>>) {
-    if (!changed.size) return
-    const paths: string[] = []
-    for (const [path, stamp] of changed) {
-      if (stamp) files.set(path, stamp)
-      else files.delete(path)
-      paths.push(`/${relative(root, path).split(sep).join("/")}`)
-    }
-    workspaceRevisions.set(vite, randomUUID())
-    vite.ws.send("avibe:public-change", { paths })
-  }
-
-  return { root, track, changes, publish, tracks: (path: string) => files.has(path) }
-}
-
 // Idle warmed sessions never poll on a timer: passive native fs.watch delivers
 // file notifications with zero periodic I/O, while request preflight check()
 // guarantees freshness for reopened pages and requests even if native events
@@ -188,7 +133,7 @@ export function observeWorkspace(
   excludeDir?: string,
   options: ObserveWorkspaceOptions = {}
 ) {
-  workspaceRevisions.set(vite, randomUUID())
+  let revision = randomUUID()
   const watchImpl: NativeWatchFn = options.watch ?? ((target, opts, listener) => fsWatch(target, opts, listener))
   const recursiveWatch = options.recursiveWatch ?? (process.platform === "darwin" || process.platform === "win32")
   const scanTree = options.scan ?? scanWorkspaceTree
@@ -201,11 +146,20 @@ export function observeWorkspace(
   const dataDir = join(watchedRoot, "data")
   const assets = observePublicAssets(vite, watchedRoot)
   let previous = initial.files
+  // Explicit public globs turn the directory itself into a source input. Only
+  // those workspaces need the original tree-membership check for public/.
+  let publicGlob: Promise<Snapshot> | undefined
+  async function watchPublicGlob() {
+    publicGlob ??= scanWorkspaceTree(workspace, excludeDir, true).then(({ files }) =>
+      new Map([...files].filter(([path]) => isStrictlyWithinDir(path, assets.root))))
+    await publicGlob
+  }
   let fallbackDelay = consumerFallbackMs
   let requiresWarm = false
   let closed = false
   let running: Promise<void> | undefined
   let queued: Promise<void> | undefined
+  let backgroundPending = false
   let debounceTimer: ReturnType<typeof setTimeout> | undefined
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined
   const nativeWatchers = new Map<string, FSWatcher>()
@@ -237,6 +191,7 @@ export function observeWorkspace(
   }
 
   function releaseWatchersAndTimers() {
+    assets.close()
     clearDebounceTimer()
     clearFallbackTimer()
     closeNativeWatchers()
@@ -284,7 +239,7 @@ export function observeWorkspace(
       const watcher = watchImpl(dir, { recursive, persistent: false }, (_eventType, filename) => {
         if (closed || requiresWarm) return
         if (isExcludedNativeEvent(dir, filename, recursive, dataDir, canonicalExclude)) return
-        if (filename && isStrictlyWithinDir(join(dir, filename), assets.root) && !assets.tracks(join(dir, filename))) return
+        if (filename && isStrictlyWithinDir(join(dir, filename), assets.root) && !hasLiveConsumers()) return
         scheduleNativeScan()
       })
       watcher.on("error", (error) => {
@@ -317,37 +272,36 @@ export function observeWorkspace(
     }
   }
 
-  async function scan() {
+  async function scan(background: boolean) {
     if (closed || requiresWarm) return
     const started = performance.now()
-    const [current, publicChanges] = await Promise.all([scanTree(workspace, excludeDir), assets.changes()])
+    const glob = publicGlob
+    const [current, reusable] = await Promise.all([
+      glob ? scanWorkspaceTree(workspace, excludeDir, true) : scanTree(workspace, excludeDir),
+      assets.check(background)
+    ])
+    if (glob) {
+      const baseline = await glob
+      for (const [path, stamp] of baseline) previous.set(path, stamp)
+      baseline.clear()
+    }
     if (closed) return
     // Slow volumes and unusually large source trees should never keep a
     // consumer in a continuous scan. Native events and requests don't wait.
     fallbackDelay = Math.max(consumerFallbackMs, Math.min(30_000, (performance.now() - started) * 50))
-    const changed = new Map<string, "change" | "add" | "unlink">()
+    if (!reusable) requiresWarm = true
+    const changed: string[] = []
     for (const [file, signature] of current.files) {
       const old = previous.get(file)
       if (old?.identity === signature.identity) continue
-      changed.set(file, old ? "change" : "add")
+      // Fast path only for ordinary source edits with the runtime-owned plugin
+      // stack. Config, resolution and compiler inputs have caches outside the
+      // graph; a non-increasing mtime can fool Tailwind's internal scanner.
+      if (!old || old.link || signature.link || signature.mtime <= old.mtime || vite.config.configFile ||
+          !/\.[cm]?[jt]sx?$/i.test(file) || /(?:^|[\\/])[^\\/]*config\.[^\\/]+$/i.test(file)) requiresWarm = true
+      changed.push(file)
     }
-    for (const file of previous.keys()) if (!current.files.has(file)) changed.set(file, "unlink")
-    if (current.root !== watchedRoot) requiresWarm = true
-    for (const [file, event] of changed) {
-      const old = previous.get(file)
-      const stamp = current.files.get(file)
-      // Config, resolution and compiler inputs have caches outside the graph;
-      // a non-increasing mtime can fool Tailwind's internal scanner. A new,
-      // unrelated file is not in itself a reason to evict a whole session.
-      const name = relative(watchedRoot, file).split(sep).join("/")
-      if (old?.link || stamp?.link || vite.config.configFile || name === "index.html" ||
-          /(?:^|\/)(?:[^/]*config\.[^/]+|package\.json|\.env(?:\..*)?)$/i.test(name) ||
-          (event === "change" && (stamp!.mtime <= old!.mtime || !/\.[cm]?[jt]sx?$/i.test(name))) ||
-          (event === "unlink" && Object.values(vite.environments).some(env => env.moduleGraph.getModulesByFile(file.replaceAll("\\", "/"))?.size))) {
-        requiresWarm = true
-        break
-      }
-    }
+    if (previous.size !== current.files.size || current.root !== watchedRoot) requiresWarm = true
     previous = current.files
     if (requiresWarm) {
       releaseWatchersAndTimers()
@@ -357,34 +311,34 @@ export function observeWorkspace(
       vite.ws.send({ type: "full-reload" })
     } else {
       if (!recursiveWatch) syncDirectoryWatchers(current.dirs, true)
-      assets.publish(publicChanges)
-      if (changed.size) {
+      if (changed.length) {
         // A cached module may inline other inputs (e.g. CSS @import), or have
         // multiple URL/query variants. Invalidate before ANY conditional GET;
         // then let Vite deliver its normal plugin hooks and React HMR messages.
-        workspaceRevisions.set(vite, randomUUID())
+        revision = randomUUID()
         for (const env of Object.values(vite.environments)) env.moduleGraph.invalidateAll()
-        // Let Vite match add/unlink against its actual glob importers. Vite
-        // otherwise broadcasts every HTML change in middleware mode.
-        for (const [file, event] of changed) {
-          if (!file.endsWith(".html")) vite.watcher.emit(event, file)
-        }
+        for (const file of changed) vite.watcher.emit("change", file)
       }
     }
   }
 
   function startScan() {
-    clearDebounceTimer()
-    clearFallbackTimer()
-    running = scan().finally(() => {
+    const background = backgroundPending
+    backgroundPending = false
+    if (background) {
+      clearDebounceTimer()
+      clearFallbackTimer()
+    }
+    running = scan(background).finally(() => {
       running = undefined
       if (!closed && !requiresWarm && hasLiveConsumers()) scheduleFallbackPoll()
     })
     return running
   }
 
-  async function check() {
+  async function check(background = false) {
     if (closed || requiresWarm) return false
+    backgroundPending ||= background
     if (!running) await startScan()
     else {
       queued ??= running.catch(() => {}).then(() => { queued = undefined; return startScan() })
@@ -395,9 +349,8 @@ export function observeWorkspace(
 
   function runBackgroundCheck(trigger: "native" | "fallback" | "connect") {
     if (closed || requiresWarm) return
-    if (trigger === "fallback" && running) return
-    if (trigger !== "fallback" && running && queued) return
-    void check().catch((error) => {
+    if (running && queued) { backgroundPending = true; return }
+    void check(true).catch((error) => {
       console.error(JSON.stringify({ level: "warn", source: "show-runtime", event: "workspace-poll-error", sessionId, trigger, message: String(error) }))
     })
   }
@@ -458,7 +411,9 @@ export function observeWorkspace(
 
   return {
     check,
-    trackPublic: assets.track,
+    assets,
+    watchPublicGlob,
+    get revision() { return revision },
     close() {
       if (closed) return
       closed = true

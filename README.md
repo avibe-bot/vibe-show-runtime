@@ -259,7 +259,9 @@ Each warm session observes its workspace without idle polling:
 - **On every request or reopen:** freshness checks still run before reusing Vite, without a
   time-based grace period. Unchanged source does not need a new dependency scan. The runtime
   does not walk the published `public/` archive on each check. It tracks static assets as
-  they are requested; each document handles changes only for resources it loaded.
+  they are requested; each document handles changes only for resources it loaded. Linux
+  checks static assets on the consumer fallback. Explicit module imports remain source
+  inputs, and globs into `public/` opt that tree back into the source scan.
 - **Resource release:** structural rebuilds (`requiresWarm`), session suspension, idle pruning,
   and server shutdown close all native watchers, timers, and WebSocket listeners.
 
@@ -274,9 +276,8 @@ If native watching cannot attach (for example, OS watch-limit exhaustion), the r
 request preflight preserves freshness on reopen/requests, and open HMR clients use the
 consumer-gated fallback.
 
-Ordinary JS/TS edits invalidate transforms before Vite handles conditional GETs. Vite matches
-file additions against its glob importers rather than reloading for every new file. Shared
-compiler and resolver inputs (including symlinks, package metadata, stylesheets and config)
+Ordinary JS/TS edits invalidate transforms before Vite handles conditional GETs. Shared
+compiler and resolver inputs (including source membership, symlinks, package metadata and CSS)
 can still require a full rebuild, as can preserved timestamps and custom Vite configs.
 Concurrent requests share one rebuild; a live refresh does not recreate deleted scaffold files.
 
