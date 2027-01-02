@@ -18,7 +18,7 @@ export function showHmrTransitionPlugin(options: { fallbackDelaySeconds?: number
       return null
     },
     load(id) {
-      if (id === resolvedClientModuleId) return hmrTransitionScript()
+      if (id === resolvedClientModuleId) return hmrTransitionScript(base)
       return null
     },
     transformIndexHtml(html) {
@@ -80,14 +80,17 @@ html.avs-hmr-debug.avs-hmr-updated body {
 `
 }
 
-function hmrTransitionScript() {
+function hmrTransitionScript(base: string) {
   return `
 const hot = import.meta.hot;
 let overlayTimer;
-const debugEnabled =
-  typeof window !== "undefined" &&
-  (new URLSearchParams(window.location.search).has("avibe_hmr_debug") ||
-    window.localStorage.getItem("avibe:hmr-debug") === "1");
+let debugEnabled = false;
+try {
+  debugEnabled =
+    typeof window !== "undefined" &&
+    (new URLSearchParams(window.location.search).has("avibe_hmr_debug") ||
+      window.localStorage?.getItem("avibe:hmr-debug") === "1");
+} catch {}
 
 if (hot && typeof window !== "undefined" && typeof document !== "undefined" && !window.__avibeShowHmrTransitionsInstalled) {
   window.__avibeShowHmrTransitionsInstalled = true;
@@ -119,6 +122,50 @@ if (hot && typeof window !== "undefined" && typeof document !== "undefined" && !
     afterTimer = setTimeout(() => {
       document.documentElement.classList.remove("avs-hmr-updated");
     }, 1100);
+  });
+}
+
+if (hot && typeof window !== "undefined" && !window.__avibeShowPublicChangeInstalled) {
+  window.__avibeShowPublicChangeInstalled = true;
+  const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+  const norm = (s) => "/" + s.replace(/^\\/+/, "").replace(/\\/{2,}/g, "/");
+  const basePath = new URL(${JSON.stringify(base)}, window.location.origin).pathname;
+  const baseSegs = (basePath.endsWith("/") ? basePath : basePath + "/").slice(1, -1).split("/").filter(Boolean).map(decode);
+  const used = new Set();
+  let reloading = false;
+  const record = (raw) => {
+    if (typeof raw !== "string" || !raw) return;
+    let url;
+    try { url = new URL(raw, window.location.href); } catch { return; }
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== window.location.origin) return;
+    const segs = url.pathname.slice(1).split("/");
+    if (baseSegs.length && (segs.length <= baseSegs.length || baseSegs.some((seg, i) => decode(segs[i]) !== seg))) return;
+    used.add(norm("/" + decode(segs.slice(baseSegs.length).join("/"))));
+  };
+  const scanPerf = (type) => {
+    if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") return;
+    for (const entry of performance.getEntriesByType(type)) record(entry.name);
+  };
+  scanPerf("navigation");
+  scanPerf("resource");
+  try {
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) record(entry.name);
+    }).observe({ type: "resource", buffered: true });
+  } catch {}
+  hot.on("avibe:public-change", (data) => {
+    if (reloading || !Array.isArray(data?.paths) || data.paths.length === 0) return;
+    scanPerf("resource");
+    for (const raw of data.paths) {
+      if (typeof raw !== "string" || !raw) continue;
+      const p = norm(raw);
+      const dir = p.endsWith("/index.html") ? p.slice(0, -10) : "";
+      if (used.has(p) || (dir && (used.has(dir) || (dir.length > 1 && used.has(dir.slice(0, -1)))))) {
+        reloading = true;
+        window.location.reload();
+        return;
+      }
+    }
   });
 }
 
