@@ -32,7 +32,7 @@ export function observePublicAssets(vite: ViteDevServer, workspace: string) {
   // A public asset explicitly loaded as code (including API or ?raw) is a
   // compiler input, unlike a browser's plain script, image or fetch.
   const inputs = new Map<string, string | undefined>()
-  const indexed = new Map<string, boolean>()
+  const indexed = new Set<string>()
   let closed = false
 
   async function identity(path: string) {
@@ -41,14 +41,16 @@ export function observePublicAssets(vite: ViteDevServer, workspace: string) {
       if (!inside(root, target)) return
       const s = await lstat(target, { bigint: true })
       if (s.isFile()) return digest(`${target}:${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`)
-    } catch (error) {
-      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+    } catch {
+      // A URL may name a route rather than a valid filesystem path.
+      return undefined
     }
   }
 
   async function register(path: string, exists: boolean) {
-    if (closed || !vite.config.publicDir || (indexed.get(path) ?? false) === exists) return
-    indexed.set(path, exists)
+    if (closed || !vite.config.publicDir || indexed.has(path) === exists) return
+    if (exists) indexed.add(path)
+    else indexed.delete(path)
     const file = join(vite.config.publicDir, relative(root, path))
     indexing.run(true, () => vite.watcher.emit(exists ? "add" : "unlink", file))
     // Vite applies its index update after its watchChange hooks settle.
@@ -59,7 +61,16 @@ export function observePublicAssets(vite: ViteDevServer, workspace: string) {
     const path = join(root, pathname)
     if (!inside(root, path)) return
     const stamp = await identity(path)
-    if (!served.has(path)) served.set(path, stamp)
+    // A reader who just fetched the current bytes doesn't need a catch-up
+    // reload. Preserve older stamps only for already connected readers.
+    const last = vite.ws.clients.size && served.has(path) ? served.get(path) : stamp
+    served.delete(path)
+    served.set(path, last)
+    if (served.size > 1024) {
+      const oldest = served.keys().next().value!
+      served.delete(oldest)
+      indexed.delete(oldest)
+    }
     await register(path, stamp !== undefined)
     return stamp
   }
@@ -68,7 +79,13 @@ export function observePublicAssets(vite: ViteDevServer, workspace: string) {
     const path = join(root, pathname)
     if (indexing.getStore() || !inside(root, path) || inputs.has(path)) return
     const stamp = await identity(path)
-    if (resolveOnly && stamp === undefined) return
+    if (resolveOnly && stamp === undefined) {
+      // Keep an unresolved public import live, but don't turn every existing
+      // source module into a second stat of a hypothetical public shadow.
+      const name = relative(root, path)
+      if (/^data(?:[\\/]|$)/i.test(name) || await lstat(join(workspace, name)).catch(() => undefined)) return
+    }
+    if (inputs.has(path)) return
     inputs.set(path, stamp)
     if (stamp) await register(path, true)
   }
@@ -77,10 +94,10 @@ export function observePublicAssets(vite: ViteDevServer, workspace: string) {
     for (const [path, stamp] of inputs) if (await identity(path) !== stamp) return false
     if (background) {
       const ids: string[] = []
-      for (const [path, stamp] of served) {
+      for (const [path, stamp] of [...served]) {
         if (closed) return false
         const current = await identity(path)
-        if (current === stamp) continue
+        if (current === stamp || !served.has(path) || served.get(path) !== stamp) continue
         served.set(path, current) // remember misses across delete/recreate
         await register(path, current !== undefined)
         ids.push(digest(`/${relative(root, path).split(sep).join("/")}`))

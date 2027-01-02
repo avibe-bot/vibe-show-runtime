@@ -155,13 +155,47 @@ function workspaceFileBoundaryPlugin(
   boundary: WorkspaceFileBoundary,
   observer: () => ReturnType<typeof observeWorkspace> | undefined
 ): Plugin {
+  async function publicInput(file: string) {
+    for (const base of boundary.workspaceRoots) {
+      const path = relative(join(base, "public"), file)
+      if (path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) {
+        await observer()?.assets.input(path)
+        return
+      }
+    }
+  }
+
   return {
     name: "avibe-show-workspace-file-boundary",
     enforce: "pre",
     apply: "serve",
     async transform(code, id) {
-      if (code.includes("import.meta.glob") && /(?:^|[/'"`])public\//.test(code) &&
-          relativeWithin(boundary.workspaceRoots, id) !== undefined) await observer()?.watchPublicGlob()
+      const file = ssrModuleFilePath(id)
+      if (!file || relativeWithin(boundary.workspaceRoots, file) === undefined) return null
+      if (isCSSRequest(id)) {
+        // CSS imports are inlined without passing through load(). Tailwind
+        // also reports its entire content scan via addWatchFile, so don't
+        // treat all of those candidates as imported stylesheet dependencies.
+        for (const match of code.matchAll(/(?:@import\s+|url\(\s*)["']?([^"'()\s;]+)/gi)) {
+          const ref = match[1].replace(/[?#].*$/, "")
+          if (!ref || ref.startsWith("//") || /^[a-z]+:/i.test(ref)) continue
+          if (ref.startsWith("/")) await observer()?.assets.input(ref, true)
+          await publicInput(resolve(ref.startsWith("/") ? boundary.workspace : dirname(file), ref.replace(/^\//, "")))
+        }
+      } else if (code.includes("import.meta.glob")) {
+        const patterns = importGlobSpecifiers(code)
+        if (!patterns.length || patterns.some((pattern) => {
+          // Compare the directory before the first glob operator. A pattern
+          // rooted at the workspace can include public/ without naming it.
+          const prefix = pattern.split(/[*?{[(]/, 1)[0]
+          const directory = prefix.slice(0, prefix.lastIndexOf("/") + 1)
+          const root = resolve(pattern.startsWith("/") ? boundary.workspace : dirname(file), directory.replace(/^\//, ""))
+          return boundary.workspaceRoots.some((base) => {
+            const published = join(base, "public")
+            return relativeWithin([root], published) !== undefined || relativeWithin([published], root) !== undefined
+          })
+        })) await observer()?.watchPublicGlob()
+      }
       return null
     },
     async resolveId(id, importer) {
@@ -174,15 +208,7 @@ function workspaceFileBoundaryPlugin(
     async load(id) {
       if (id.startsWith("\0")) return null
       const file = ssrModuleFilePath(id)
-      if (file) {
-        for (const base of boundary.workspaceRoots) {
-          const path = relative(join(base, "public"), file)
-          if (path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) {
-            await observer()?.assets.input(path)
-            break
-          }
-        }
-      }
+      if (file) await publicInput(file)
       if (this.environment.name === "client") {
         if (await isDeniedClientDataModuleTarget(id, boundary)) {
           throw new Error("Show Page workspace data/ is not served to browsers")
@@ -205,7 +231,9 @@ function workspaceFileBoundaryPlugin(
       server.middlewares.use((request, response, next) => {
         void isDeniedWorkspaceRequest(request.url, boundary).then(async (denied) => {
           if (!denied) {
-            const pathname = decodeRequestPath(request.url)
+            // Boundary validation above deliberately decodes nested escapes.
+            // Vite serves the once-decoded name, including literal escapes.
+            const pathname = decodeRequestPath(request.url, 1)
             const current = observer()
             if (current) {
               const asset = pathname && !pathname.startsWith("/@") ? await current.assets.request(pathname) : undefined
@@ -496,7 +524,7 @@ function relativeWithin(roots: string[], target: string): string | undefined {
   return undefined
 }
 
-function decodeRequestPath(rawUrl: string | undefined): string | undefined {
+function decodeRequestPath(rawUrl: string | undefined, passes = 3): string | undefined {
   if (!rawUrl) return "/"
   let pathname: string
   try {
@@ -506,7 +534,7 @@ function decodeRequestPath(rawUrl: string | undefined): string | undefined {
     pathname = new URL(normalizedUrl, "http://show-runtime.local").pathname
     // Decode more than once so nested encodings cannot turn into traversal or a
     // dot segment in a later middleware layer.
-    for (let pass = 0; pass < 3; pass += 1) {
+    for (let pass = 0; pass < passes; pass += 1) {
       const decoded = decodeURIComponent(pathname)
       if (decoded === pathname) break
       pathname = decoded

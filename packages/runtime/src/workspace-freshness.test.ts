@@ -41,6 +41,7 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   await writeFile(join(src, "theme.css"), ".before { color: red }")
   await mkdir(join(root, "public"))
   await writeFile(join(root, "public/asset.txt"), "unchanged")
+  await writeFile(join(root, "public/report%20final.txt"), "percent")
   await writeFile(join(root, "public/report.html"), "<p>other</p>")
   await writeFile(join(root, "public/widget.js"), "window.widget = 1")
   // A root symlink must still be scanned, but never descend into nested links.
@@ -135,6 +136,11 @@ it("keeps cached HTTP/ETags, route membership and an open HMR client current wit
   await writeFile(asset, "modified!")
   await utimes(asset, 1000, 1000)
   expect(await (await get("asset.txt", { "if-none-match": before.headers.get("etag")! })).text()).toBe("modified!")
+  const literal = await get("report%2520final.txt")
+  expect(await literal.text()).toBe("percent")
+  const literalPath = join(root, "public/report%20final.txt")
+  await writeFile(literalPath, "changed")
+  expect(await (await get("report%2520final.txt", { "if-none-match": literal.headers.get("etag")! })).text()).toBe("changed")
   // One live refresh; racing ensure calls must not re-scaffold the deleted file.
   const config = join(src, "show-runtime-config.ts")
   await rm(config)
@@ -193,7 +199,10 @@ it("treats explicitly imported public files and glob membership as compiler inpu
   await mkdir(join(root, "src"))
   await writeFile(join(root, "src/App.tsx"), "export default () => null")
   await writeFile(join(root, "src/icon.ts"), 'import icon from "/fresh.png"; export default icon')
-  await writeFile(join(root, "src/templates.ts"), 'export const pages = import.meta.glob("../public/*.html", { eager: true, query: "?raw" })')
+  await writeFile(join(root, "src/templates.ts"), 'export const pages = import.meta.glob("../**/new*.html", { eager: true, query: "?raw" })')
+  await writeFile(join(root, "src/theme.css"), '@import "../public/theme.css";')
+  await writeFile(join(root, "public/theme.css"), '.before { color: red }')
+  await writeFile(join(root, "src/image.css"), '.tile { background: url("/image.png"); }')
   const input = join(root, "public/input.json")
   await writeFile(input, '{"value":"before"}')
   server = await startShowRuntimeServer({ workspaceRoot: join(temp, "workspaces"), dependencyRoot, cacheRoot: join(temp, "cache") })
@@ -208,10 +217,35 @@ it("treats explicitly imported public files and glob membership as compiler inpu
   const icon = await get("src/icon.ts")
   expect(icon.status).toBe(200)
   expect(await icon.text()).toContain("fresh.png")
+  const theme = await get("src/theme.css?direct")
+  expect(await theme.text()).toContain(".before")
+  await writeFile(join(root, "public/theme.css"), '.after { color: blue }')
+  expect(await (await get("src/theme.css?direct", theme.headers.get("etag")!)).text()).toContain(".after")
+  await (await get("src/image.css?direct")).text()
+  await writeFile(join(root, "public/image.png"), "image")
+  expect(await (await get("src/image.css?direct")).text()).toContain("/sessions/test/app/image.png")
   expect(await (await get("src/templates.ts")).text()).not.toContain("new.html")
   await writeFile(join(root, "public/new.html"), "hello")
   expect(await (await get("src/templates.ts")).text()).toContain("new.html")
 }, 60_000)
+
+it("keeps plain scripts live outside Vite's client graph", async () => {
+  temp = await realpath(await mkdtemp(join(tmpdir(), "show-plain-")))
+  const script = join(temp, "widget.js")
+  await writeFile(script, "window.widget = 1")
+  await utimes(script, 1000, 1000)
+  const fake = createFakeVite()
+  const observer = observeWorkspace(temp, "plain", fake.vite, await scanWorkspaceTree(temp), undefined, {
+    watch: createFakeWatchRegistry().watch
+  })
+  try {
+    await writeFile(script, "window.widget = 2")
+    expect(await observer.check()).toBe(true)
+    expect(fake.sent).toContainEqual({ type: "full-reload" })
+  } finally {
+    observer.close()
+  }
+})
 
 it("never walks the published archive or reacts to an unused publication", async () => {
   temp = await realpath(await mkdtemp(join(tmpdir(), "show-public-")))

@@ -317,7 +317,11 @@ export function observeWorkspace(
         // then let Vite deliver its normal plugin hooks and React HMR messages.
         revision = randomUUID()
         for (const env of Object.values(vite.environments)) env.moduleGraph.invalidateAll()
+        const graph = vite.environments.client.moduleGraph
+        const needsReload = changed.some((file) => !graph.getModulesByFile(file.replaceAll("\\", "/"))?.size)
         for (const file of changed) vite.watcher.emit("change", file)
+        // Plain workspace scripts and API handlers need not enter the client graph.
+        if (needsReload) vite.ws.send({ type: "full-reload" })
       }
     }
   }
